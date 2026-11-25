@@ -34,6 +34,7 @@ try:
         QSpinBox,
         QSplitter,
         QTableWidget,
+        QHeaderView,
         QTableWidgetItem,
         QTabWidget,
         QTextBrowser,
@@ -232,7 +233,7 @@ class _BisectionTab(QWidget):
         self._table.setHorizontalHeaderLabels(self._HEADERS)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setAlternatingRowColors(True)
-        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._table.setStyleSheet(
             f"font-family: {FONT_FAMILY_MONO}; font-size: 13px;"
         )
@@ -392,7 +393,7 @@ class _PlotterTab(QWidget):
             self._draw_empty()
         else:
             lbl = QLabel(
-                "⚠ matplotlib no está instalado. Instálalo con: pip install matplotlib"
+                "matplotlib no está instalado. Instálalo con: pip install matplotlib"
             )
             lbl.setStyleSheet(f"color: {COLOR_FEEDBACK_ERROR}; font-size: 15px;")
             lbl.setAlignment(Qt.AlignCenter)
