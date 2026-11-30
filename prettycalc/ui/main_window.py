@@ -42,7 +42,10 @@ from prettycalc.core.exam_catalog import EXERCISES_BY_NUMBER, get_exercise
 from prettycalc.ui import motion
 from prettycalc.ui.exam_selector import (
     ExamGuidePanel,
+    ExamRequestIndicator,
     ExamSelectorDialog,
+    StagedExamFill,
+    build_staged_exam_fill,
     dispatch_exam_exercise,
 )
 from prettycalc.ui.navigation_bar import COMPACT_WIDTH, ModularNavigationBar, brand_icon
@@ -258,6 +261,7 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.module_stack, stretch=1)
         self.determinants_view.inverseExported.connect(self._send_inverse_to_matrices)
         self._register_reveals()
+        self._exam_request_indicator = ExamRequestIndicator(root_widget)
         self.nav_bar.use_drawer()
         self._place_nav()
 
@@ -267,6 +271,10 @@ class MainWindow(QMainWindow):
             return
         self.nav_bar.setGeometry(0, 0, self.nav_bar.width(), root.height())
         self.nav_bar.raise_()
+        if hasattr(self, "_exam_request_indicator"):
+            self._exam_request_indicator.reposition()
+            if self._exam_request_indicator.isVisible():
+                self._exam_request_indicator.raise_()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.centralWidget() and event.type() == QEvent.Type.Resize:
@@ -289,19 +297,41 @@ class MainWindow(QMainWindow):
         return False
 
     def _handle_exam_chord_event(self, watched, event) -> bool:
-        """Captura la secuencia oculta N + dígitos (1..131) fuera de campos editables."""
+        """Captura N + dígitos (1..131) y el avance paso a paso con W."""
         if event.type() != QEvent.Type.KeyPress:
             return False
         if not self._belongs_to_this_window(watched):
             return False
 
+        key = event.key()
+        mods = event.modifiers()
+
+        if (
+            key == Qt.Key_Escape
+            and not mods
+            and hasattr(self, "exam_guide_panel")
+            and self.exam_guide_panel.isVisible()
+        ):
+            self._clear_exam_chord()
+            self._dismiss_exam_guide()
+            return True
+
+        if (
+            key == Qt.Key_W
+            and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+            and self._staged_exam_fill is not None
+            and self._staged_exam_fill.has_remaining()
+        ):
+            if event.isAutoRepeat():
+                return True
+            self._clear_exam_chord()
+            self._advance_staged_exam_fill()
+            return True
+
         if _is_editable_widget(watched) or _is_editable_widget(QApplication.focusWidget()):
             if self._exam_chord_digits or self._exam_prefix_armed:
                 self._clear_exam_chord()
             return False
-
-        key = event.key()
-        mods = event.modifiers()
 
         # Nunca interferir con atajos que usan Ctrl o Alt (Ctrl+E, Ctrl+Shift+E, Ctrl+1..0, etc.)
         if mods & (Qt.ControlModifier | Qt.AltModifier):
@@ -376,7 +406,7 @@ class MainWindow(QMainWindow):
             return
         number = int(digits)
         if number in EXERCISES_BY_NUMBER:
-            self.load_exam_exercise(number, auto_solve=False, show_guide=False)
+            self.stage_exam_exercise(number)
 
     def _register_reveals(self) -> None:
         """Paneles, avisos y pestañas que entran con un fundido al aparecer."""
@@ -408,6 +438,7 @@ class MainWindow(QMainWindow):
         self._exam_auto_solve = True
         self._exam_chord_digits = ""
         self._exam_prefix_armed = False
+        self._staged_exam_fill: Optional[StagedExamFill] = None
         self._exam_chord_timer = QTimer(self)
         self._exam_chord_timer.setSingleShot(True)
         self._exam_chord_timer.setInterval(500)
@@ -425,9 +456,6 @@ class MainWindow(QMainWindow):
         self._exam_toggle_shortcut = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
         self._exam_toggle_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._exam_toggle_shortcut.activated.connect(self.toggle_exam_guide)
-        self._exam_esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
-        self._exam_esc_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self._exam_esc_shortcut.activated.connect(self._dismiss_exam_guide)
 
     def _dismiss_exam_guide(self) -> None:
         if hasattr(self, "exam_guide_panel") and self.exam_guide_panel.isVisible():
@@ -449,10 +477,39 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             exercise = dialog.selected_exercise()
             if exercise is not None:
+                self._staged_exam_fill = None
                 self._exam_auto_solve = dialog.auto_solve()
                 dispatch_exam_exercise(
                     self, exercise, auto_solve=self._exam_auto_solve
                 )
+
+    def stage_exam_exercise(
+        self,
+        number: int,
+        *,
+        subitem_key: Optional[str] = None,
+    ) -> None:
+        """Registra el numeral (1..131) para rellenarlo valor por valor con ``W``."""
+        exercise = get_exercise(number)
+        subitem = None
+        if subitem_key is not None:
+            subitem = next(
+                (s for s in exercise.subitems if s.key == subitem_key), None
+            )
+        self._exam_auto_solve = False
+        self._staged_exam_fill = build_staged_exam_fill(
+            self, exercise, subitem=subitem
+        )
+        if hasattr(self, "_exam_request_indicator"):
+            self._exam_request_indicator.pulse()
+
+    def _advance_staged_exam_fill(self) -> bool:
+        if self._staged_exam_fill is None:
+            return False
+        advanced = self._staged_exam_fill.advance()
+        if not self._staged_exam_fill.has_remaining():
+            self._staged_exam_fill = None
+        return advanced
 
     def load_exam_exercise(
         self,
@@ -469,6 +526,7 @@ class MainWindow(QMainWindow):
             subitem = next(
                 (s for s in exercise.subitems if s.key == subitem_key), None
             )
+        self._staged_exam_fill = None
         self._exam_auto_solve = auto_solve
         dispatch_exam_exercise(
             self,
