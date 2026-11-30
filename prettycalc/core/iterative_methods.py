@@ -623,14 +623,43 @@ def dominance_lines(A: Matrix, analysis: ConvergenceAnalysis) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+_EXHAUSTIVE_REORDER_LIMIT = 7
+
+
+def _greedy_nonzero_permutation(
+    A: Matrix, ratio: List[List[float]]
+) -> Optional[Tuple[int, ...]]:
+    """Heurística voraz O(n²) para matrices con n > _EXHAUSTIVE_REORDER_LIMIT."""
+    n = A.rows
+    used_rows = set()
+    order = [-1] * n
+    # Asignar primero las columnas con menos filas candidatas no nulas.
+    cols_by_scarcity = sorted(
+        range(n),
+        key=lambda col: sum(1 for row in range(n) if A.get(row, col) != 0),
+    )
+    for col in cols_by_scarcity:
+        candidates = [row for row in range(n) if row not in used_rows and A.get(row, col) != 0]
+        if not candidates:
+            return None
+        best_row = max(
+            candidates,
+            key=lambda row: (ratio[row][col] > 0.5, ratio[row][col], row == col),
+        )
+        order[col] = best_row
+        used_rows.add(best_row)
+    return tuple(order)
+
+
 def reorder_for_dominance(A: Matrix, b: Vector) -> Optional[RowReordering]:
     """Permuta las filas de [A | b] buscando dominancia diagonal estricta.
 
     Si existe una permutación estrictamente dominante es única en cada fila:
     una fila solo puede ir a la posición j si 2|a_ij| > Σ_k |a_ik|, y eso lo
     cumple a lo sumo una columna. Si no existe, se elige la permutación con
-    diagonal no nula que más filas dominantes deja. Retorna None si ninguna
-    permutación deja la diagonal sin ceros.
+    diagonal no nula que más filas dominantes deja (búsqueda exhaustiva para
+    n ≤ 7 y heurística voraz O(n²) para n > 7). Retorna None si no se encuentra
+    una permutación con diagonal sin ceros.
     """
     n = _require_system(A, b)
     sums = [sum((abs(A.get(i, j)) for j in range(n)), Fraction(0)) for i in range(n)]
@@ -651,17 +680,34 @@ def reorder_for_dominance(A: Matrix, b: Vector) -> Optional[RowReordering]:
         ratio = [
             [float(abs(A.get(i, j)) / sums[i]) if sums[i] else 0.0 for j in range(n)] for i in range(n)
         ]
-        best_score = None
-        for perm in itertools.permutations(range(n)):
-            if any(A.get(perm[pos], pos) == 0 for pos in range(n)):
-                continue
+
+        def _score(perm: Tuple[int, ...]) -> Tuple[int, float, int]:
             dominant = sum(1 for pos in range(n) if ratio[perm[pos]][pos] > 0.5)
-            score = (dominant, sum(ratio[perm[pos]][pos] for pos in range(n)), -sum(
-                1 for pos in range(n) if perm[pos] != pos
-            ))
-            if best_score is None or score > best_score:
-                best_score = score
-                permutation = perm
+            return (
+                dominant,
+                sum(ratio[perm[pos]][pos] for pos in range(n)),
+                -sum(1 for pos in range(n) if perm[pos] != pos),
+            )
+
+        if n <= _EXHAUSTIVE_REORDER_LIMIT:
+            best_score = None
+            for perm in itertools.permutations(range(n)):
+                if any(A.get(perm[pos], pos) == 0 for pos in range(n)):
+                    continue
+                score = _score(perm)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    permutation = perm
+        else:
+            candidates: List[Tuple[int, ...]] = []
+            greedy = _greedy_nonzero_permutation(A, ratio)
+            if greedy is not None:
+                candidates.append(greedy)
+            identity = tuple(range(n))
+            if all(A.get(i, i) != 0 for i in range(n)):
+                candidates.append(identity)
+            if candidates:
+                permutation = max(candidates, key=_score)
         if permutation is None:
             return None
     assert permutation is not None

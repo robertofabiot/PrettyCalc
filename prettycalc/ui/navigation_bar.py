@@ -491,7 +491,8 @@ class ModularNavigationBar(QFrame):
         for index, (glyph, label) in enumerate(tabs):
             short = SHORT_LABELS[index] if index < len(SHORT_LABELS) else label
             btn = NavItem(glyph, label, short)
-            btn.setToolTip(f"{label}  (Ctrl+{index + 1})")
+            shortcut_digit = (index + 1) % 10
+            btn.setToolTip(f"{label}  (Ctrl+{shortcut_digit})")
             btn.setAccessibleName(label)
             btn.setCheckable(True)
             self._group.addButton(btn, index)

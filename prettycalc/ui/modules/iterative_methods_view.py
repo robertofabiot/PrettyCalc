@@ -102,6 +102,7 @@ FIRST_ITERATION_STEP = 4
 
 #: Tolerancias ofrecidas (texto, valor exacto).
 TOLERANCES = (
+    ("5 %  (0.05)", Fraction(1, 20)),
     ("10⁻²  (0.01)", Fraction(1, 10**2)),
     ("10⁻³  (0.001)", Fraction(1, 10**3)),
     ("10⁻⁴  (0.0001)", Fraction(1, 10**4)),
@@ -110,7 +111,7 @@ TOLERANCES = (
     ("10⁻⁸", Fraction(1, 10**8)),
     ("10⁻¹⁰", Fraction(1, 10**10)),
 )
-DEFAULT_TOLERANCE_INDEX = 2
+DEFAULT_TOLERANCE_INDEX = 3
 
 #: Casos de prueba: (id, rótulo, ayuda, A, b).
 EXAMPLES = (
@@ -1114,3 +1115,46 @@ class IterativeMethodsView(QWidget):
         height = header.height() + sum(table.rowHeight(r) for r in range(table.rowCount())) + 6
         table.setMinimumHeight(height)
         table.setMaximumHeight(height)
+
+    def load_exam_preset(
+        self,
+        a: list,
+        b: list,
+        *,
+        x0: Optional[list] = None,
+        method: str = "both",
+        tol_fraction: Fraction = Fraction(1, 20),
+        criterion: str = "relative",
+        max_iter: int = 50,
+        auto_solve: bool = True,
+    ) -> None:
+        """Carga un sistema desde el selector de examen y ejecuta Jacobi/Gauss-Seidel."""
+        n = len(a)
+        init_x0 = x0 if x0 is not None else [0] * n
+        self._loading = True
+        try:
+            self.grid.set_matrix(Matrix([list(row) + [val] for row, val in zip(a, b)]))
+            self._sync_x0()
+            self.x0_grid.set_matrix(Matrix([init_x0]), record=False)
+            if method == "jacobi":
+                self.jacobi_btn.setChecked(True)
+            elif method == "gauss_seidel":
+                self.gs_btn.setChecked(True)
+            else:
+                self.both_btn.setChecked(True)
+            tol_idx = next(
+                (i for i, (_label, val) in enumerate(TOLERANCES) if val == tol_fraction),
+                DEFAULT_TOLERANCE_INDEX,
+            )
+            self.tolerance_combo.setCurrentIndex(tol_idx)
+            self.criterion_combo.setCurrentIndex(0 if criterion == "absolute" else 1)
+            self.max_iter_spin.setValue(max_iter)
+        finally:
+            self._loading = False
+        self.active_example = None
+        for button in self.example_buttons.values():
+            button.setChecked(False)
+        self._analysis_timer.stop()
+        self.refresh_analysis()
+        if auto_solve:
+            self.iterate()

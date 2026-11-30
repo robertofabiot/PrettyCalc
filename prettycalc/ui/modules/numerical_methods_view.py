@@ -25,6 +25,7 @@ from typing import Optional, Tuple
 
 try:
     from PySide6.QtWidgets import (
+        QCheckBox,
         QFrame,
         QGridLayout,
         QGroupBox,
@@ -69,6 +70,7 @@ from prettycalc.core.numerical_methods import (
     bisection,
     compute_plot_data,
     compute_positional,
+    maclaurin_exp,
     propagate_error,
     compute_numerical_error,
     BisectionResult,
@@ -88,8 +90,10 @@ from prettycalc.ui.feedback import show_toast
 from prettycalc.ui.tables import MONO_TABLE_STYLE, fill_numeric_rows, style_data_table
 from prettycalc.ui.theme import (
     COLOR_ACCENT_WARNING,
+    COLOR_BG_BASE,
     COLOR_FEEDBACK_ERROR,
     COLOR_FEEDBACK_SUCCESS,
+    COLOR_INTERACTIVE_DISABLED,
     COLOR_INTERACTIVE_IDLE,
     COLOR_SURFACE_ELEVATED,
     COLOR_SURFACE_INNER,
@@ -202,6 +206,7 @@ class _BisectionTab(QWidget):
     """Pestaña del método de bisección con tabla de historial iterativo."""
 
     _HEADERS = ["k", "a", "b", "xr", "f(a)", "f(b)", "f(xr)", "Eβ", "εₐ"]
+    _HEADERS_PCT = ["k", "xₗ", "xᵤ", "xᵣ", "f(xₗ)", "f(xᵤ)", "f(xᵣ)", "signo", "Eβ", "εₐ (%)"]
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -229,12 +234,15 @@ class _BisectionTab(QWidget):
         self._maxiter_spin.setRange(1, 500)
         self._maxiter_spin.setValue(50)
         self._maxiter_spin.setStyleSheet(f"font-size: 14px; font-family: {FONT_FAMILY_MONO};")
+        self._ea_pct_chk = QCheckBox("Paro por εₐ (%) < εₛ (modo examen)")
+        self._ea_pct_chk.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 13px;")
 
         lv.addLayout(_field_row("f(x) =", self._fx_edit, "Expresión en x. Usa ** para potencia."))
         lv.addLayout(_field_row("a =", self._a_edit))
         lv.addLayout(_field_row("b =", self._b_edit))
         lv.addLayout(_field_row("Tolerancia E =", self._tol_edit))
         lv.addLayout(_field_row("Máx. iteraciones =", self._maxiter_spin))
+        lv.addWidget(self._ea_pct_chk)
 
         self._calc_btn = QPushButton("Calcular — Bisección")
         self._calc_btn.setObjectName("primaryAction")
@@ -283,6 +291,32 @@ class _BisectionTab(QWidget):
         except ValueError:
             return ea
 
+    def load_preset(
+        self,
+        expr: str,
+        a: float,
+        b: float,
+        tol: float,
+        max_iter: int = 50,
+        *,
+        stop_by_ea_pct: bool = False,
+        auto_solve: bool = True,
+    ) -> None:
+        self._fx_edit.setText(expr)
+        self._a_edit.setText(f"{a:g}")
+        self._b_edit.setText(f"{b:g}")
+        self._tol_edit.setText(f"{tol:g}")
+        self._maxiter_spin.setValue(max_iter)
+        self._ea_pct_chk.setChecked(stop_by_ea_pct)
+        if auto_solve:
+            self._calculate()
+        else:
+            self._table.setRowCount(0)
+            self._badge.setText("Esperando cálculo")
+            self._badge.setStyleSheet(idle_badge_style())
+            self._info_lbl.setText("")
+            self._scipy_lbl.setText("")
+
     def _calculate(self) -> None:
         # Leer parámetros
         fx_str = self._fx_edit.text().strip()
@@ -295,8 +329,11 @@ class _BisectionTab(QWidget):
             show_toast(self, "Revisa que a, b y E sean números válidos.", kind="error")
             return
 
+        stop_pct = self._ea_pct_chk.isChecked()
         try:
-            result: BisectionResult = bisection(fx_str, a, b, tol, max_it)
+            result: BisectionResult = bisection(
+                fx_str, a, b, tol, max_it, stop_by_ea_pct=stop_pct
+            )
         except ValueError as exc:
             self._badge.setText(str(exc))
             self._badge.setStyleSheet(badge_style(COLOR_FEEDBACK_ERROR))
@@ -309,18 +346,36 @@ class _BisectionTab(QWidget):
             show_toast(self, f"Error inesperado: {exc}", kind="error")
             return
 
+        headers = self._HEADERS_PCT if stop_pct else self._HEADERS
+        self._table.setColumnCount(len(headers))
+        self._table.setHorizontalHeaderLabels(headers)
+
         # Mostrar en tabla: números a la derecha, alineados por el punto decimal.
-        rows = [
-            [
-                str(row.k),
-                f"{row.a:.8g}", f"{row.b:.8g}",
-                f"{row.xr:.10g}",
-                f"{row.fa:.6g}", f"{row.fb:.6g}", f"{row.fxr:.6g}",
-                f"{row.eb:.6f}",
-                self._format_ea(row.ea),
+        if stop_pct:
+            rows = [
+                [
+                    str(row.k),
+                    f"{row.a:.6f}", f"{row.b:.6f}",
+                    f"{row.xr:.6f}",
+                    f"{row.fa:.6g}", f"{row.fb:.6g}", f"{row.fxr:.6f}",
+                    row.sign_fa_fxr or "—",
+                    f"{row.eb:.6f}",
+                    self._format_ea(row.ea),
+                ]
+                for row in result.history
             ]
-            for row in result.history
-        ]
+        else:
+            rows = [
+                [
+                    str(row.k),
+                    f"{row.a:.8g}", f"{row.b:.8g}",
+                    f"{row.xr:.10g}",
+                    f"{row.fa:.6g}", f"{row.fb:.6g}", f"{row.fxr:.6g}",
+                    f"{row.eb:.6f}",
+                    self._format_ea(row.ea),
+                ]
+                for row in result.history
+            ]
         fill_numeric_rows(self._table, rows)
 
 
@@ -428,17 +483,17 @@ class _PlotterTab(QWidget):
 
     def _draw_empty(self) -> None:
         self._ax.clear()
-        self._ax.set_facecolor("#1a1a2e")
-        self._fig.patch.set_facecolor("#13131f")
-        self._ax.set_xlabel("x", color="#b0b0d0")
-        self._ax.set_ylabel("f(x)", color="#b0b0d0")
-        self._ax.tick_params(colors="#b0b0d0")
-        self._ax.spines["bottom"].set_color("#444466")
-        self._ax.spines["left"].set_color("#444466")
+        self._ax.set_facecolor(COLOR_SURFACE_INNER)
+        self._fig.patch.set_facecolor(COLOR_BG_BASE)
+        self._ax.set_xlabel("x", color=COLOR_TEXT_MUTED)
+        self._ax.set_ylabel("f(x)", color=COLOR_TEXT_MUTED)
+        self._ax.tick_params(colors=COLOR_TEXT_MUTED)
+        self._ax.spines["bottom"].set_color(COLOR_TEXT_MUTED)
+        self._ax.spines["left"].set_color(COLOR_TEXT_MUTED)
         self._ax.spines["top"].set_visible(False)
         self._ax.spines["right"].set_visible(False)
-        self._ax.set_title("Ingresa f(x) y pulsa Graficar", color="#888899")
-        self._ax.grid(True, color="#2a2a4a", linestyle="--", linewidth=0.6)
+        self._ax.set_title("Ingresa f(x) y pulsa Graficar", color=COLOR_TEXT_MUTED)
+        self._ax.grid(True, color=COLOR_INTERACTIVE_DISABLED, linestyle="--", linewidth=0.6)
         self._canvas.draw()
 
     def _plot(self) -> None:
@@ -464,28 +519,28 @@ class _PlotterTab(QWidget):
             return
 
         self._ax.clear()
-        self._ax.set_facecolor("#1a1a2e")
-        self._fig.patch.set_facecolor("#13131f")
+        self._ax.set_facecolor(COLOR_SURFACE_INNER)
+        self._fig.patch.set_facecolor(COLOR_BG_BASE)
 
         self._ax.plot(
             data.x, data.y,
-            color="#7ec8e3", linewidth=1.8,
+            color=COLOR_INTERACTIVE_IDLE, linewidth=1.8,
             label=f"f(x) = {fx_str}",
         )
-        self._ax.axhline(0, color="#555577", linewidth=0.8, linestyle="-")
-        self._ax.axvline(0, color="#555577", linewidth=0.8, linestyle="-")
-        self._ax.set_xlabel("x", color="#b0b0d0", fontsize=11)
-        self._ax.set_ylabel("f(x)", color="#b0b0d0", fontsize=11)
-        self._ax.set_title(f"f(x) = {fx_str}", color="#d0d0ee", fontsize=12)
-        self._ax.tick_params(colors="#b0b0d0")
-        self._ax.spines["bottom"].set_color("#444466")
-        self._ax.spines["left"].set_color("#444466")
+        self._ax.axhline(0, color=COLOR_TEXT_MUTED, linewidth=0.8, linestyle="-", alpha=0.6)
+        self._ax.axvline(0, color=COLOR_TEXT_MUTED, linewidth=0.8, linestyle="-", alpha=0.6)
+        self._ax.set_xlabel("x", color=COLOR_TEXT_MUTED, fontsize=11)
+        self._ax.set_ylabel("f(x)", color=COLOR_TEXT_MUTED, fontsize=11)
+        self._ax.set_title(f"f(x) = {fx_str}", color=COLOR_TEXT_PRIMARY, fontsize=12)
+        self._ax.tick_params(colors=COLOR_TEXT_MUTED)
+        self._ax.spines["bottom"].set_color(COLOR_TEXT_MUTED)
+        self._ax.spines["left"].set_color(COLOR_TEXT_MUTED)
         self._ax.spines["top"].set_visible(False)
         self._ax.spines["right"].set_visible(False)
-        self._ax.grid(True, color="#2a2a4a", linestyle="--", linewidth=0.6)
-        legend = self._ax.legend(
-            facecolor="#1a1a2e", edgecolor="#444466",
-            labelcolor="#d0d0ee", fontsize=10,
+        self._ax.grid(True, color=COLOR_INTERACTIVE_DISABLED, linestyle="--", linewidth=0.6)
+        self._ax.legend(
+            facecolor=COLOR_SURFACE_ELEVATED, edgecolor=COLOR_INTERACTIVE_DISABLED,
+            labelcolor=COLOR_TEXT_PRIMARY, fontsize=10,
         )
         self._canvas.draw()
         show_toast(self, "Gráfica actualizada.", kind="success")
@@ -539,6 +594,13 @@ class _PositionalTab(QWidget):
         )
         self._browser.setPlaceholderText("Ingresa un entero y pulsa «Descomponer».")
         root.addWidget(self._browser, stretch=1)
+
+    def load_preset(self, number: int, *, auto_solve: bool = True) -> None:
+        self._num_edit.setText(str(number))
+        if auto_solve:
+            self._calculate()
+        else:
+            self._browser.clear()
 
     def _calculate(self) -> None:
         raw = self._num_edit.text().strip()
@@ -676,16 +738,15 @@ class _NumericalErrorsTab(QWidget):
         cv.addWidget(info_box)
 
         # ── Bloque 2: Propagación de error ───────────────────────────────────
-        prop_box = QGroupBox("Calculadora de Propagación de Error  —  f(x) = sin(x) + x²")
+        prop_box = QGroupBox("Calculadora de Propagación de Error  —  df = f′(x)·Δx  vs  Δf")
         prop_box.setStyleSheet(info_box.styleSheet())
         pb = QVBoxLayout(prop_box)
         pb.setSpacing(8)
 
         formula_lbl = QLabel(
             "<i style='font-size:14px;'>"
-            "f′(x) = cos(x) + 2x&nbsp;&nbsp;|&nbsp;&nbsp;"
-            "Δy ≈ f′(x)·Δx&nbsp;&nbsp;|&nbsp;&nbsp;"
-            "Δy<sub>real</sub> = f(x+Δx) − f(x)"
+            "df = f′(x)·Δx&nbsp;&nbsp;|&nbsp;&nbsp;"
+            "Δf<sub>real</sub> = f(x+Δx) − f(x)"
             "</i>"
         )
         formula_lbl.setTextFormat(Qt.RichText)
@@ -693,6 +754,7 @@ class _NumericalErrorsTab(QWidget):
         pb.addWidget(formula_lbl)
 
         input_row = QHBoxLayout()
+        self._prop_fx_edit = _make_line_edit("f(x) (ej: sin(x) + x**2)", "sin(x) + x**2")
         self._prop_x_edit = _make_line_edit("valor de x", "1.0")
         self._prop_dx_edit = _make_line_edit("Δx", "0.1")
         self._prop_btn = QPushButton("Calcular Propagación")
@@ -700,7 +762,11 @@ class _NumericalErrorsTab(QWidget):
         self._prop_btn.setCursor(Qt.PointingHandCursor)
         self._prop_btn.clicked.connect(self._calc_propagation)
 
-        for lbl_text, widget in [("x =", self._prop_x_edit), ("Δx =", self._prop_dx_edit)]:
+        for lbl_text, widget in [
+            ("f(x) =", self._prop_fx_edit),
+            ("x =", self._prop_x_edit),
+            ("Δx =", self._prop_dx_edit),
+        ]:
             lbl = QLabel(lbl_text)
             lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 14px; min-width: 30px;")
             input_row.addWidget(lbl)
@@ -740,6 +806,46 @@ class _NumericalErrorsTab(QWidget):
         eb.addWidget(self._err_result_lbl)
         cv.addWidget(err_box)
 
+        # ── Bloque 4: Serie de Maclaurin para e^x ────────────────────────────
+        mac_box = QGroupBox("Serie de Maclaurin  —  eˣ = 1 + x + x²/2! + x³/3! + …")
+        mac_box.setStyleSheet(info_box.styleSheet())
+        mb = QVBoxLayout(mac_box)
+        mb.setSpacing(8)
+
+        mac_row = QHBoxLayout()
+        self._mac_x_edit = _make_line_edit("x", "0.5")
+        self._mac_tol_edit = _make_line_edit("εₛ (%)", "0.05")
+        self._mac_true_edit = _make_line_edit("valor verdadero", "1.648721")
+        self._mac_btn = QPushButton("Calcular Maclaurin")
+        self._mac_btn.setObjectName("primaryAction")
+        self._mac_btn.setCursor(Qt.PointingHandCursor)
+        self._mac_btn.clicked.connect(self._calc_maclaurin)
+
+        for lbl_text, widget in [
+            ("x =", self._mac_x_edit),
+            ("εₛ (%) =", self._mac_tol_edit),
+            ("xᵥ =", self._mac_true_edit),
+        ]:
+            lbl = QLabel(lbl_text)
+            lbl.setStyleSheet(f"color: {COLOR_TEXT_MUTED}; font-size: 14px;")
+            mac_row.addWidget(lbl)
+            mac_row.addWidget(widget)
+        mac_row.addWidget(self._mac_btn)
+        mb.addLayout(mac_row)
+
+        self._mac_result_lbl = _mono_label()
+        mb.addWidget(self._mac_result_lbl)
+
+        self._mac_table = QTableWidget(0, 5)
+        self._mac_table.setObjectName("maclaurinTable")
+        self._mac_table.setHorizontalHeaderLabels(["Términos", "Término agregado", "Aproximación", "εₜ (%)", "εₐ (%)"])
+        self._mac_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        style_data_table(self._mac_table)
+        self._mac_table.setStyleSheet(MONO_TABLE_STYLE)
+        self._mac_table.setMinimumHeight(200)
+        mb.addWidget(self._mac_table)
+        cv.addWidget(mac_box)
+
         cv.addStretch(1)
 
         # Envolver en QScrollArea
@@ -755,7 +861,37 @@ class _NumericalErrorsTab(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
 
+    def load_propagation_preset(self, expr: str, x: float, dx: float, *, auto_solve: bool = True) -> None:
+        self._prop_fx_edit.setText(expr)
+        self._prop_x_edit.setText(f"{x:g}")
+        self._prop_dx_edit.setText(f"{dx:g}")
+        if auto_solve:
+            self._calc_propagation()
+        else:
+            self._prop_result_lbl.setText("")
+
+    def load_error_preset(self, x_true: float, x_approx: float, *, auto_solve: bool = True) -> None:
+        self._xtrue_edit.setText(f"{x_true:g}")
+        self._xapprox_edit.setText(f"{x_approx:g}")
+        if auto_solve:
+            self._calc_error()
+        else:
+            self._err_result_lbl.setText("")
+
+    def load_maclaurin_preset(
+        self, x: float, tol_pct: float, true_value: float, *, auto_solve: bool = True
+    ) -> None:
+        self._mac_x_edit.setText(f"{x:g}")
+        self._mac_tol_edit.setText(f"{tol_pct:g}")
+        self._mac_true_edit.setText(f"{true_value:.6f}")
+        if auto_solve:
+            self._calc_maclaurin()
+        else:
+            self._mac_result_lbl.setText("")
+            self._mac_table.setRowCount(0)
+
     def _calc_propagation(self) -> None:
+        expr_str = self._prop_fx_edit.text().strip() or "sin(x) + x**2"
         try:
             x = float(self._prop_x_edit.text())
             dx = float(self._prop_dx_edit.text())
@@ -764,25 +900,60 @@ class _NumericalErrorsTab(QWidget):
             return
 
         try:
-            res = propagate_error(x, dx)
+            res = propagate_error(x, dx, expr_str=expr_str)
         except Exception as exc:  # noqa: BLE001
             show_toast(self, f"Error: {exc}", kind="error")
             return
 
         c = COLOR_INTERACTIVE_IDLE
         lines = [
-            f"<b style='color:{c};'>f(x)</b> = sin({x}) + {x}² = <b>{res.fx:.10g}</b>",
-            f"<b style='color:{c};'>f′(x)</b> = cos({x}) + 2·{x} = <b>{res.fpx:.10g}</b>",
-            f"<b style='color:{c};'>Δy ≈ f′(x)·Δx</b> = {res.fpx:.6g} · {dx} = "
-            f"<b style='color:{COLOR_FEEDBACK_SUCCESS};'>{res.dy_approx:.10g}</b>",
-            f"<b style='color:{c};'>f(x+Δx)</b> = f({x}+{dx}) = <b>{res.fx_dx:.10g}</b>",
-            f"<b style='color:{c};'>Δy<sub>real</sub></b> = f(x+Δx) − f(x) = "
-            f"<b style='color:{COLOR_FEEDBACK_SUCCESS};'>{res.dy_real:.10g}</b>",
-            f"<b style='color:{c};'>|Δy_aprox − Δy_real|</b> = "
-            f"<b style='color:{COLOR_ACCENT_WARNING};'>{res.abs_diff:.6e}</b>",
+            f"<b style='color:{c};'>f(x) = {_html_escape(res.expr_str)}</b>  ⇒  f({x}) = <b>{res.fx:.6f}</b>",
+            f"<b style='color:{c};'>f′(x) = {_html_escape(res.derivative_str)}</b>  ⇒  f′({x}) = <b>{res.fpx:.6f}</b>",
+            f"<b style='color:{c};'>df ≈ f′(x)·Δx</b> = {res.fpx:.6g} · {dx} = "
+            f"<b style='color:{COLOR_FEEDBACK_SUCCESS};'>{res.dy_approx:.6f}</b>",
+            f"<b style='color:{c};'>f(x+Δx)</b> = f({x + dx:g}) = <b>{res.fx_dx:.6f}</b>",
+            f"<b style='color:{c};'>Δf<sub>real</sub></b> = f(x+Δx) − f(x) = "
+            f"<b style='color:{COLOR_FEEDBACK_SUCCESS};'>{res.dy_real:.6f}</b>",
+            f"<b style='color:{c};'>|df − Δf<sub>real</sub>|</b> = "
+            f"<b style='color:{COLOR_ACCENT_WARNING};'>{res.abs_diff:.6f}</b>",
         ]
         self._prop_result_lbl.setText("<br>".join(lines))
         show_toast(self, "Propagación calculada.", kind="success")
+
+    def _calc_maclaurin(self) -> None:
+        try:
+            x = float(self._mac_x_edit.text())
+            tol_pct = float(self._mac_tol_edit.text())
+            tv_raw = self._mac_true_edit.text().strip()
+            true_val = float(tv_raw) if tv_raw else None
+        except ValueError:
+            show_toast(self, "Ingresa valores numéricos válidos para Maclaurin.", kind="error")
+            return
+
+        try:
+            res = maclaurin_exp(x, tol_pct=tol_pct, true_value=true_val)
+        except Exception as exc:  # noqa: BLE001
+            show_toast(self, f"Error: {exc}", kind="error")
+            return
+
+        rows = [
+            [
+                str(r.term_count),
+                f"{r.added_term:.6f}",
+                f"{r.approx:.6f}",
+                f"{r.et_pct:.6f}" if r.et_pct is not None else "—",
+                f"{r.ea_pct:.6f}" if r.ea_pct is not None else "—",
+            ]
+            for r in res.history
+        ]
+        fill_numeric_rows(self._mac_table, rows)
+
+        status = "convergió (εₐ < εₛ)" if res.converged else "límite alcanzado"
+        self._mac_result_lbl.setText(
+            f"<b style='color:{COLOR_FEEDBACK_SUCCESS};'>e^{res.x:g} ≈ {res.approx:.6f}</b>  "
+            f"({res.terms_used} términos, {status};  xᵥ = {res.true_value:.6f})."
+        )
+        show_toast(self, f"Maclaurin calculado en {res.terms_used} términos.", kind="success")
 
     def _calc_error(self) -> None:
         try:
@@ -923,21 +1094,21 @@ class _NewtonRaphsonTab(QWidget):
     # ── Gráfica ──────────────────────────────────────────────────────────────
 
     def _style_axes(self) -> None:
-        self._ax.set_facecolor("#1a1a2e")
-        self._fig.patch.set_facecolor("#13131f")
-        self._ax.tick_params(colors="#b0b0d0")
-        self._ax.spines["bottom"].set_color("#444466")
-        self._ax.spines["left"].set_color("#444466")
+        self._ax.set_facecolor(COLOR_SURFACE_INNER)
+        self._fig.patch.set_facecolor(COLOR_BG_BASE)
+        self._ax.tick_params(colors=COLOR_TEXT_MUTED)
+        self._ax.spines["bottom"].set_color(COLOR_TEXT_MUTED)
+        self._ax.spines["left"].set_color(COLOR_TEXT_MUTED)
         self._ax.spines["top"].set_visible(False)
         self._ax.spines["right"].set_visible(False)
-        self._ax.grid(True, color="#2a2a4a", linestyle="--", linewidth=0.6)
-        self._ax.set_xlabel("x", color="#b0b0d0", fontsize=11)
-        self._ax.set_ylabel("f(x)", color="#b0b0d0", fontsize=11)
+        self._ax.grid(True, color=COLOR_INTERACTIVE_DISABLED, linestyle="--", linewidth=0.6)
+        self._ax.set_xlabel("x", color=COLOR_TEXT_MUTED, fontsize=11)
+        self._ax.set_ylabel("f(x)", color=COLOR_TEXT_MUTED, fontsize=11)
 
     def _draw_empty(self) -> None:
         self._ax.clear()
         self._style_axes()
-        self._ax.set_title("Pulsa Calcular para ver f(x) y las tangentes", color="#888899")
+        self._ax.set_title("Pulsa Calcular para ver f(x) y las tangentes", color=COLOR_TEXT_MUTED)
         self._canvas.draw()
 
     def _draw_result(self, fx_str: str, result: NewtonResult) -> None:
@@ -956,33 +1127,57 @@ class _NewtonRaphsonTab(QWidget):
         self._ax.clear()
         self._style_axes()
         if data is not None:
-            self._ax.plot(data.x, data.y, color="#7ec8e3", linewidth=1.8, label=f"f(x) = {fx_str}")
-        self._ax.axhline(0, color="#555577", linewidth=0.8)
+            self._ax.plot(data.x, data.y, color=COLOR_INTERACTIVE_IDLE, linewidth=1.8, label=f"f(x) = {fx_str}")
+        self._ax.axhline(0, color=COLOR_TEXT_MUTED, linewidth=0.8, alpha=0.6)
 
         # Cada tangente en (x_i, f(x_i)) corta el eje x en x_{i+1}.
         for row in result.history:
             if math.isfinite(row.f_xi):
-                self._ax.plot([row.x_i], [row.f_xi], "o", color="#f0a86b", markersize=5)
+                self._ax.plot([row.x_i], [row.f_xi], "o", color=COLOR_ACCENT_WARNING, markersize=5)
             if row.x_next is not None:
                 self._ax.plot(
                     [row.x_i, row.x_next], [row.f_xi, 0.0],
-                    linestyle="--", color="#f0a86b", linewidth=1.0, alpha=0.8,
+                    linestyle="--", color=COLOR_ACCENT_WARNING, linewidth=1.0, alpha=0.8,
                 )
 
         if result.converged and result.root is not None:
             self._ax.plot(
-                [result.root], [0.0], "*", color="#8fd18f", markersize=12,
+                [result.root], [0.0], "*", color=COLOR_FEEDBACK_SUCCESS, markersize=12,
                 label="aproximación obtenida",
             )
 
-        self._ax.set_title("Newton-Raphson: f(x), tangentes y aproximación", color="#d0d0ee", fontsize=12)
-        legend = self._ax.legend(loc="best", fontsize=9)
-        legend.get_frame().set_facecolor("#1a1a2e")
-        for text in legend.get_texts():
-            text.set_color("#d0d0ee")
+        self._ax.set_title("Newton-Raphson: f(x), tangentes y aproximación", color=COLOR_TEXT_PRIMARY, fontsize=12)
+        legend = self._ax.legend(
+            loc="best", fontsize=9,
+            facecolor=COLOR_SURFACE_ELEVATED, edgecolor=COLOR_INTERACTIVE_DISABLED,
+            labelcolor=COLOR_TEXT_PRIMARY,
+        )
         self._canvas.draw()
 
     # ── Cálculo ──────────────────────────────────────────────────────────────
+
+    def load_preset(
+        self,
+        expr: str,
+        x0: float,
+        tol_pct: float,
+        max_iter: int = 50,
+        *,
+        auto_solve: bool = True,
+    ) -> None:
+        self._fx_edit.setText(expr)
+        self._x0_edit.setText(f"{x0:g}")
+        self._tol_edit.setText(f"{tol_pct:g}")
+        self._maxiter_spin.setValue(max_iter)
+        if auto_solve:
+            self._calculate()
+        else:
+            self._table.setRowCount(0)
+            self._badge.setText("Esperando cálculo")
+            self._badge.setStyleSheet(idle_badge_style())
+            self._info_lbl.setText("")
+            if _MPL_OK:
+                self._draw_empty()
 
     def _calculate(self) -> None:
         fx_str = self._fx_edit.text().strip()
@@ -1101,4 +1296,60 @@ class NumericalMethodsView(QWidget):
         self._tabs.addTab(self._newton_tab, "Newton-Raphson")
 
         root.addWidget(self._tabs)
+
+    def load_bisection_preset(
+        self,
+        expr: str,
+        a: float,
+        b: float,
+        tol: float,
+        max_iter: int = 50,
+        *,
+        stop_by_ea_pct: bool = False,
+        auto_solve: bool = True,
+    ) -> None:
+        self._tabs.setCurrentIndex(0)
+        self._bisection_tab.load_preset(
+            expr, a, b, tol, max_iter,
+            stop_by_ea_pct=stop_by_ea_pct,
+            auto_solve=auto_solve,
+        )
+
+    def load_positional_preset(self, number: int, *, auto_solve: bool = True) -> None:
+        self._tabs.setCurrentIndex(2)
+        self._positional_tab.load_preset(number, auto_solve=auto_solve)
+
+    def load_propagation_preset(
+        self, expr: str, x: float, dx: float, *, auto_solve: bool = True
+    ) -> None:
+        self._tabs.setCurrentIndex(3)
+        self._errors_tab.load_propagation_preset(expr, x, dx, auto_solve=auto_solve)
+
+    def load_error_preset(
+        self, x_true: float, x_approx: float, *, auto_solve: bool = True
+    ) -> None:
+        self._tabs.setCurrentIndex(3)
+        self._errors_tab.load_error_preset(x_true, x_approx, auto_solve=auto_solve)
+
+    def load_maclaurin_preset(
+        self, x: float, tol_pct: float, true_value: float, *, auto_solve: bool = True
+    ) -> None:
+        self._tabs.setCurrentIndex(3)
+        self._errors_tab.load_maclaurin_preset(
+            x, tol_pct, true_value, auto_solve=auto_solve
+        )
+
+    def load_newton_preset(
+        self,
+        expr: str,
+        x0: float,
+        tol_pct: float,
+        max_iter: int = 50,
+        *,
+        auto_solve: bool = True,
+    ) -> None:
+        self._tabs.setCurrentIndex(4)
+        self._newton_tab.load_preset(
+            expr, x0, tol_pct, max_iter, auto_solve=auto_solve
+        )
 

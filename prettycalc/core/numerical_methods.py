@@ -125,6 +125,8 @@ class BisectionRow:
     fxr: float
     eb: float            # cota de error (b-a)/2
     ea: str              # error relativo aproximado (string para manejar "-" y "No definido")
+    sign_fa_fxr: str = ""
+    ea_pct: Optional[float] = None
 
 
 @dataclass
@@ -154,6 +156,7 @@ class BisectionResult:
     scipy_root: Optional[float] = None
     scipy_diff: Optional[float] = None
     scipy_available: bool = False
+    stop_by_ea_pct: bool = False
 
 
 def bisection(
@@ -162,6 +165,7 @@ def bisection(
     b: float,
     tol: float,
     max_iter: int,
+    stop_by_ea_pct: bool = False,
 ) -> BisectionResult:
     """Método de bisección para encontrar raíces de f(x) = 0.
 
@@ -169,8 +173,11 @@ def bisection(
         expr_str: Expresión de f(x) como string (ej. "x**3 - 2*x - 5").
         a: Extremo izquierdo del intervalo.
         b: Extremo derecho del intervalo.
-        tol: Tolerancia de error (> 0).
+        tol: Tolerancia de error (> 0). En decimal si ``stop_by_ea_pct=False``
+             o en porcentaje ``εₛ (%)`` si ``stop_by_ea_pct=True``.
         max_iter: Número máximo de iteraciones (≥ 1).
+        stop_by_ea_pct: Si es True, detiene cuando ``εₐ (%) < tol`` (criterio
+            de examen) y registra el signo de ``f(a)·f(xr)``.
 
     Returns:
         BisectionResult con historial completo.
@@ -200,24 +207,27 @@ def bisection(
     if not math.isfinite(fb):
         raise ValueError(f"f(b) = f({b}) no es finito: {fb}.")
 
+    eff_tol = (tol / 100.0) if stop_by_ea_pct else tol
+    theo = max(0, math.ceil(math.log2((b - a) / eff_tol))) if (b - a) > 0 and eff_tol > 0 else 0
+
     # Raíces exactas en los extremos
     if fa == 0.0:
-        theo = math.ceil(math.log2((b - a) / tol)) if (b - a) > 0 and tol > 0 else 0
         return BisectionResult(
             expr_str=expr_str, a0=a, b0=b, tol=tol, max_iter=max_iter,
             theoretical_iters=theo, fa0=fa, fb0=fb,
             root=a, converged=True,
             stop_reason=f"f(a) = 0 exacto. La raíz es x = {a}.",
             scipy_available=False,
+            stop_by_ea_pct=stop_by_ea_pct,
         )
     if fb == 0.0:
-        theo = math.ceil(math.log2((b - a) / tol)) if (b - a) > 0 and tol > 0 else 0
         return BisectionResult(
             expr_str=expr_str, a0=a, b0=b, tol=tol, max_iter=max_iter,
             theoretical_iters=theo, fa0=fa, fb0=fb,
             root=b, converged=True,
             stop_reason=f"f(b) = 0 exacto. La raíz es x = {b}.",
             scipy_available=False,
+            stop_by_ea_pct=stop_by_ea_pct,
         )
 
     if fa * fb >= 0:
@@ -227,12 +237,10 @@ def bisection(
             "Verifica que el intervalo contenga una raíz."
         )
 
-    # ── Iteraciones teóricas ──────────────────────────────────────────────────
-    theo = math.ceil(math.log2((b - a) / tol))
-
     result = BisectionResult(
         expr_str=expr_str, a0=a, b0=b, tol=tol, max_iter=max_iter,
         theoretical_iters=theo, fa0=fa, fb0=fb,
+        stop_by_ea_pct=stop_by_ea_pct,
     )
 
     # ── Iteraciones ───────────────────────────────────────────────────────────
@@ -255,19 +263,33 @@ def bisection(
             fak = float("nan")
             fbk = float("nan")
 
+        prod = fak * fxr
+        if not math.isfinite(prod):
+            sign_str = "?"
+        elif prod < 0:
+            sign_str = "−"
+        elif prod > 0:
+            sign_str = "+"
+        else:
+            sign_str = "0"
+
         # Error relativo aproximado
+        ea_pct_val: Optional[float] = None
         if k == 1:
             ea_str = "—"
         elif xr == 0.0:
             ea_str = "No definido"
         else:
             ea_val = abs((xr - xr_prev) / xr)  # type: ignore[arg-type]
-            ea_str = f"{ea_val:.6e}"
+            ea_pct_val = ea_val * 100.0
+            ea_str = f"{ea_pct_val:.6f}" if stop_by_ea_pct else f"{ea_val:.6e}"
 
         result.history.append(BisectionRow(
             k=k, a=ak, b=bk, xr=xr,
             fa=fak, fb=fbk, fxr=fxr,
             eb=eb, ea=ea_str,
+            sign_fa_fxr=sign_str,
+            ea_pct=ea_pct_val,
         ))
 
         xr_prev = xr
@@ -279,7 +301,16 @@ def bisection(
             result.stop_reason = f"f(xr) = 0 exacto en iteración {k}."
             break
 
-        if eb <= tol:
+        if stop_by_ea_pct:
+            if ea_pct_val is not None and ea_pct_val < tol:
+                result.root = xr
+                result.converged = True
+                result.stop_reason = (
+                    f"Convergió en iteración {k}: "
+                    f"εₐ = {ea_pct_val:.6f} % < εₛ = {tol:g} %."
+                )
+                break
+        elif eb <= tol:
             result.root = xr
             result.converged = True
             result.stop_reason = (
@@ -304,7 +335,8 @@ def bisection(
     # ── Contraste con SciPy ───────────────────────────────────────────────────
     if _SCIPY_OK and result.root is not None:
         try:
-            sp_root = scipy_bisect(func, a, b, xtol=tol * 1e-3, maxiter=1000)
+            sp_xtol = 1e-9 if stop_by_ea_pct else tol * 1e-3
+            sp_root = scipy_bisect(func, a, b, xtol=sp_xtol, maxiter=1000)
             result.scipy_root = float(sp_root)
             result.scipy_diff = abs(result.root - result.scipy_root)
             result.scipy_available = True
@@ -525,15 +557,17 @@ def compute_positional(number: int) -> PositionalResult:
 
 @dataclass
 class ErrorPropagationResult:
-    """Resultado de la propagación de error para f(x) = sin(x) + x²."""
+    """Resultado de la propagación de error para f(x)."""
     x: float
     dx: float            # Δx
     fx: float            # f(x)
     fx_dx: float         # f(x + Δx)
-    fpx: float           # f'(x) = cos(x) + 2x
+    fpx: float           # f'(x)
     dy_approx: float     # Δy ≈ f'(x)·Δx
     dy_real: float       # Δy_real = f(x+Δx) - f(x)
     abs_diff: float      # |Δy_approx - Δy_real|
+    expr_str: str = "sin(x) + x**2"
+    derivative_str: str = "cos(x) + 2*x"
 
 
 @dataclass
@@ -547,19 +581,71 @@ class NumericalErrorResult:
     zero_true: bool               # True si x_v == 0 (división imposible)
 
 
-def propagate_error(x: float, dx: float) -> ErrorPropagationResult:
-    """Calcula propagación de error para f(x) = sin(x) + x².
+@dataclass
+class MaclaurinRow:
+    """Una fila de la aproximación de eˣ mediante serie de Maclaurin."""
+    term_count: int
+    power: int
+    added_term: float
+    approx: float
+    et_pct: Optional[float]
+    ea_pct: Optional[float]
+
+
+@dataclass
+class MaclaurinResult:
+    """Resultado completo de la serie de Maclaurin para eˣ."""
+    x: float
+    tol_pct: float
+    true_value: float
+    approx: float
+    terms_used: int
+    converged: bool
+    history: List[MaclaurinRow] = field(default_factory=list)
+
+
+def propagate_error(
+    x: float,
+    dx: float,
+    expr_str: Optional[str] = None,
+) -> ErrorPropagationResult:
+    """Calcula propagación de error para f(x) (por defecto sin(x) + x²).
 
     Args:
         x: Punto de evaluación.
         dx: Perturbación Δx.
+        expr_str: Expresión opcional en ``x`` parseada vía SymPy.
 
     Returns:
         ErrorPropagationResult con el desglose completo.
     """
-    fx = math.sin(x) + x ** 2
-    fx_dx = math.sin(x + dx) + (x + dx) ** 2
-    fpx = math.cos(x) + 2 * x
+    cleaned = (expr_str or "").strip()
+    if not cleaned or cleaned == "sin(x) + x**2":
+        fx = math.sin(x) + x ** 2
+        fx_dx = math.sin(x + dx) + (x + dx) ** 2
+        fpx = math.cos(x) + 2 * x
+        dy_approx = fpx * dx
+        dy_real = fx_dx - fx
+        abs_diff = abs(dy_approx - dy_real)
+        return ErrorPropagationResult(
+            x=x, dx=dx,
+            fx=fx, fx_dx=fx_dx,
+            fpx=fpx,
+            dy_approx=dy_approx,
+            dy_real=dy_real,
+            abs_diff=abs_diff,
+            expr_str="sin(x) + x**2",
+            derivative_str="cos(x) + 2*x",
+        )
+
+    x_sym, expr, func = _parse_function(cleaned)
+    deriv_expr = sympy.diff(expr, x_sym)
+    dfunc = lambdify(x_sym, deriv_expr, modules=_NUMPY_MODULES)
+    fx = float(func(x))
+    fx_dx = float(func(x + dx))
+    fpx = float(dfunc(x))
+    if not (math.isfinite(fx) and math.isfinite(fx_dx) and math.isfinite(fpx)):
+        raise ValueError("La función o su derivada produce valores no finitos en x o x+Δx.")
     dy_approx = fpx * dx
     dy_real = fx_dx - fx
     abs_diff = abs(dy_approx - dy_real)
@@ -571,6 +657,8 @@ def propagate_error(x: float, dx: float) -> ErrorPropagationResult:
         dy_approx=dy_approx,
         dy_real=dy_real,
         abs_diff=abs_diff,
+        expr_str=cleaned,
+        derivative_str=str(deriv_expr),
     )
 
 
@@ -599,4 +687,59 @@ def compute_numerical_error(x_true: float, x_approx: float) -> NumericalErrorRes
         rel_error=rel_error,
         rel_error_pct=rel_error * 100.0,
         zero_true=False,
+    )
+
+
+def maclaurin_exp(
+    x: float,
+    tol_pct: float = 0.05,
+    true_value: Optional[float] = None,
+    max_terms: int = 50,
+) -> MaclaurinResult:
+    """Aproxima eˣ con la serie de Maclaurin hasta que εₐ < tol_pct."""
+    if not math.isfinite(x):
+        raise ValueError("x debe ser un número finito.")
+    if tol_pct <= 0:
+        raise ValueError("La tolerancia εₛ (%) debe ser positiva.")
+    if max_terms < 1:
+        raise ValueError("max_terms debe ser ≥ 1.")
+
+    ref_val = math.exp(x) if true_value is None else float(true_value)
+    history: List[MaclaurinRow] = []
+    approx = 0.0
+    prev_approx: Optional[float] = None
+    converged = False
+
+    for k in range(max_terms):
+        term = (x ** k) / math.factorial(k)
+        approx += term
+        et_pct = (abs(ref_val - approx) / abs(ref_val) * 100.0) if ref_val != 0 else None
+        if k == 0:
+            ea_pct: Optional[float] = None
+        elif approx == 0.0:
+            ea_pct = None
+        else:
+            ea_pct = abs(approx - prev_approx) / abs(approx) * 100.0  # type: ignore[operator]
+
+        history.append(MaclaurinRow(
+            term_count=k + 1,
+            power=k,
+            added_term=term,
+            approx=approx,
+            et_pct=et_pct,
+            ea_pct=ea_pct,
+        ))
+        prev_approx = approx
+        if ea_pct is not None and ea_pct < tol_pct:
+            converged = True
+            break
+
+    return MaclaurinResult(
+        x=x,
+        tol_pct=tol_pct,
+        true_value=ref_val,
+        approx=approx,
+        terms_used=len(history),
+        converged=converged,
+        history=history,
     )

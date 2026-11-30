@@ -618,6 +618,24 @@ class DeterminantsView(QWidget):
         self.scalar_k.setText("2")
         self.compute()
 
+    def load_exam_determinant(
+        self,
+        method: str,
+        a: list,
+        *,
+        b: Optional[list] = None,
+        k=None,
+        auto_solve: bool = True,
+    ) -> None:
+        self._set_method(method)
+        self.grid.set_matrix(Matrix(a))
+        if b is not None:
+            self.grid_b.set_matrix(Matrix(b))
+        if k is not None:
+            self.scalar_k.setText(str(k))
+        if auto_solve:
+            self.compute()
+
     # ======================================================================
     # Cálculo
     # ======================================================================

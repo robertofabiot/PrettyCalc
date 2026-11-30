@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import sys
+from typing import Optional
 
 try:
     from PySide6.QtWidgets import (
@@ -15,9 +16,15 @@ try:
         QStackedWidget,
         QPushButton,
         QTabWidget,
+        QLineEdit,
+        QPlainTextEdit,
+        QTextEdit,
+        QSpinBox,
+        QDoubleSpinBox,
+        QComboBox,
     )
-    from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette
-    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QAction, QKeySequence, QColor, QPalette, QShortcut
+    from PySide6.QtCore import QEvent, QTimer, Qt
 except ImportError:
     QMainWindow = object  # type: ignore
 
@@ -31,7 +38,13 @@ from prettycalc.ui.modules.linear_transformations_view import LinearTransformati
 from prettycalc.ui.modules.vector_spaces_view import VectorSpacesView
 from prettycalc.ui.modules.numerical_methods_view import NumericalMethodsView
 from prettycalc.ui.modules.iterative_methods_view import IterativeMethodsView
+from prettycalc.core.exam_catalog import EXERCISES_BY_NUMBER, get_exercise
 from prettycalc.ui import motion
+from prettycalc.ui.exam_selector import (
+    ExamGuidePanel,
+    ExamSelectorDialog,
+    dispatch_exam_exercise,
+)
 from prettycalc.ui.navigation_bar import COMPACT_WIDTH, ModularNavigationBar, brand_icon
 from prettycalc.ui.platform_setup import (
     apply_title_bar_theme,
@@ -96,6 +109,33 @@ _REVEALED_PANELS = (
     "combo_contradiction_btn",
 )
 
+
+
+def _digit_from_key_event(event) -> Optional[str]:
+    """Extrae el dígito '0'..'9' desde fila superior o teclado numérico."""
+    key = event.key()
+    if Qt.Key_0 <= key <= Qt.Key_9:
+        return chr(ord("0") + (key - Qt.Key_0))
+    nv = event.nativeVirtualKey()
+    if 0x30 <= nv <= 0x39:
+        return chr(nv)
+    if 0x60 <= nv <= 0x69:
+        return chr(ord("0") + (nv - 0x60))
+    return None
+
+
+def _is_editable_widget(widget) -> bool:
+    """Devuelve True si el widget es un campo de entrada de texto o numérico."""
+    if widget is None:
+        return False
+    if isinstance(
+        widget,
+        (QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox),
+    ):
+        return True
+    if isinstance(widget, QComboBox) and widget.isEditable():
+        return True
+    return False
 
 
 def _page_header_html(subtitle: str) -> str:
@@ -190,6 +230,10 @@ class MainWindow(QMainWindow):
         self.subtitle_lbl.setText(_page_header_html(_MODULE_SUBTITLES[0]))
         main_layout.addWidget(self.subtitle_lbl)
 
+        self.exam_guide_panel = ExamGuidePanel(self)
+        self.exam_guide_panel.subitemSelected.connect(self._on_exam_subitem_selected)
+        main_layout.addWidget(self.exam_guide_panel)
+
         self.module_stack = QStackedWidget()
         self.linear_systems_view = LinearSystemsView()
         self.matrix_operations_view = MatrixOperationsView()
@@ -227,7 +271,112 @@ class MainWindow(QMainWindow):
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.centralWidget() and event.type() == QEvent.Type.Resize:
             self._place_nav()
+        elif self._handle_exam_chord_event(watched, event):
+            return True
         return super().eventFilter(watched, event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        super().closeEvent(event)
+
+    def _belongs_to_this_window(self, watched) -> bool:
+        if watched is self:
+            return True
+        if isinstance(watched, QWidget):
+            return watched.window() is self
+        return False
+
+    def _handle_exam_chord_event(self, watched, event) -> bool:
+        """Captura la secuencia oculta N + dígitos (1..131) fuera de campos editables."""
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        if not self._belongs_to_this_window(watched):
+            return False
+
+        if _is_editable_widget(watched) or _is_editable_widget(QApplication.focusWidget()):
+            if self._exam_chord_digits or self._exam_prefix_armed:
+                self._clear_exam_chord()
+            return False
+
+        key = event.key()
+        mods = event.modifiers()
+
+        # Nunca interferir con atajos que usan Ctrl o Alt (Ctrl+E, Ctrl+Shift+E, Ctrl+1..0, etc.)
+        if mods & (Qt.ControlModifier | Qt.AltModifier):
+            if (self._exam_chord_digits or self._exam_prefix_armed) and key not in (
+                Qt.Key_Control,
+                Qt.Key_Shift,
+                Qt.Key_Alt,
+            ):
+                self._clear_exam_chord()
+            return False
+
+        if key == Qt.Key_N:
+            if event.isAutoRepeat():
+                return True
+            self._exam_chord_digits = ""
+            self._exam_prefix_armed = True
+            self._exam_chord_timer.stop()
+            self._exam_arm_timer.start()
+            return True
+
+        if not (self._exam_prefix_armed or self._exam_chord_digits):
+            return False
+
+        digit = _digit_from_key_event(event)
+        if digit is not None:
+            self._append_exam_digit(digit)
+            return True
+
+        if self._exam_chord_digits and key in (Qt.Key_Return, Qt.Key_Enter):
+            self._commit_exam_chord()
+            return True
+
+        if self._exam_chord_digits and key == Qt.Key_Backspace:
+            self._exam_chord_digits = self._exam_chord_digits[:-1]
+            if self._exam_chord_digits:
+                self._exam_chord_timer.start()
+            else:
+                self._exam_chord_timer.stop()
+                self._exam_arm_timer.start()
+            return True
+
+        if key == Qt.Key_Escape:
+            self._clear_exam_chord()
+            return False
+
+        if key in (Qt.Key_Shift, Qt.Key_CapsLock, Qt.Key_NumLock):
+            return False
+
+        self._clear_exam_chord()
+        return False
+
+    def _append_exam_digit(self, digit: str) -> None:
+        self._exam_prefix_armed = True
+        if hasattr(self, "_exam_arm_timer"):
+            self._exam_arm_timer.stop()
+        if len(self._exam_chord_digits) < 3:
+            self._exam_chord_digits += digit
+        self._exam_chord_timer.start()
+
+    def _clear_exam_chord(self) -> None:
+        self._exam_chord_digits = ""
+        self._exam_prefix_armed = False
+        if hasattr(self, "_exam_chord_timer"):
+            self._exam_chord_timer.stop()
+        if hasattr(self, "_exam_arm_timer"):
+            self._exam_arm_timer.stop()
+
+    def _commit_exam_chord(self) -> None:
+        digits = self._exam_chord_digits
+        self._clear_exam_chord()
+        if not digits:
+            return
+        number = int(digits)
+        if number in EXERCISES_BY_NUMBER:
+            self.load_exam_exercise(number, auto_solve=False, show_guide=False)
 
     def _register_reveals(self) -> None:
         """Paneles, avisos y pestañas que entran con un fundido al aparecer."""
@@ -256,6 +405,86 @@ class MainWindow(QMainWindow):
         prefs_action.setShortcut(QKeySequence("Ctrl+,"))
         prefs_action.triggered.connect(self.show_preferences)
         self.addAction(prefs_action)
+        self._exam_auto_solve = True
+        self._exam_chord_digits = ""
+        self._exam_prefix_armed = False
+        self._exam_chord_timer = QTimer(self)
+        self._exam_chord_timer.setSingleShot(True)
+        self._exam_chord_timer.setInterval(500)
+        self._exam_chord_timer.timeout.connect(self._commit_exam_chord)
+        self._exam_arm_timer = QTimer(self)
+        self._exam_arm_timer.setSingleShot(True)
+        self._exam_arm_timer.setInterval(2000)
+        self._exam_arm_timer.timeout.connect(self._clear_exam_chord)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self._exam_shortcut = QShortcut(QKeySequence("Ctrl+E"), self)
+        self._exam_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._exam_shortcut.activated.connect(self.open_exam_selector)
+        self._exam_toggle_shortcut = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
+        self._exam_toggle_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._exam_toggle_shortcut.activated.connect(self.toggle_exam_guide)
+        self._exam_esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._exam_esc_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        self._exam_esc_shortcut.activated.connect(self._dismiss_exam_guide)
+
+    def _dismiss_exam_guide(self) -> None:
+        if hasattr(self, "exam_guide_panel") and self.exam_guide_panel.isVisible():
+            self.exam_guide_panel.dismiss()
+
+    def toggle_exam_guide(self) -> None:
+        """Alterna la visibilidad del panel de guía del último ejercicio cargado (Ctrl+Shift+E)."""
+        panel = getattr(self, "exam_guide_panel", None)
+        if panel is None:
+            return
+        if panel.isVisible():
+            panel.dismiss()
+        elif getattr(panel, "_exercise", None) is not None:
+            panel.setVisible(True)
+
+    def open_exam_selector(self) -> None:
+        """Abre el selector oculto de ejercicios de la guía (Ctrl+E)."""
+        dialog = ExamSelectorDialog(self)
+        if dialog.exec():
+            exercise = dialog.selected_exercise()
+            if exercise is not None:
+                self._exam_auto_solve = dialog.auto_solve()
+                dispatch_exam_exercise(
+                    self, exercise, auto_solve=self._exam_auto_solve
+                )
+
+    def load_exam_exercise(
+        self,
+        number: int,
+        *,
+        auto_solve: bool = True,
+        subitem_key: Optional[str] = None,
+        show_guide: bool = True,
+    ) -> None:
+        """Carga e inyecta directamente un numeral (1..131) en su módulo."""
+        exercise = get_exercise(number)
+        subitem = None
+        if subitem_key is not None:
+            subitem = next(
+                (s for s in exercise.subitems if s.key == subitem_key), None
+            )
+        self._exam_auto_solve = auto_solve
+        dispatch_exam_exercise(
+            self,
+            exercise,
+            auto_solve=auto_solve,
+            subitem=subitem,
+            show_guide=show_guide,
+        )
+
+    def _on_exam_subitem_selected(self, exercise, subitem) -> None:
+        dispatch_exam_exercise(
+            self,
+            exercise,
+            auto_solve=getattr(self, "_exam_auto_solve", True),
+            subitem=subitem,
+        )
 
     def show_shortcuts(self) -> None:
         """Hoja de atajos de teclado (F1)."""

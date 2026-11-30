@@ -519,6 +519,47 @@ class MatrixEquationsView(QWidget):
         """Caso SI (sistema incompatible sin solución)."""
         self._load(Matrix([[1, 1], [1, 1], [2, -1]]), Vector([2, 5, 1]))
 
+    def load_exam_equation(self, a: list, b: list, *, auto_solve: bool = True) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.grid_a.set_matrix(Matrix(a))
+        self.vec_b.set_vector(Vector(b))
+        self._refresh_formula()
+        if auto_solve:
+            self.solve()
+        else:
+            self.dashboard.clear()
+            self.stepper.set_steps([])
+            self.x_view.set_empty_text("x = ?")
+            self.product_label.setText(_IDLE_PRODUCT_TEXT)
+
+    def load_exam_distributive(self, a: list, u: list, v: list, *, auto_solve: bool = True) -> None:
+        self.tabs.setCurrentIndex(1)
+        pv = self.properties_view
+        pv._select_mode(0)
+        pv.link_dims_chk.setChecked(True)
+        pv.grid_a.set_matrix(Matrix(a))
+        pv.vec_u_dist.set_vector(Vector(u))
+        pv.vec_v_dist.set_vector(Vector(v))
+        pv._refresh_validation()
+        if auto_solve:
+            pv.verify_current_property()
+        else:
+            pv._clear_results()
+
+    def load_exam_product_av(self, a: list, v: list, *, auto_solve: bool = True) -> None:
+        self.tabs.setCurrentIndex(1)
+        pv = self.properties_view
+        pv._select_mode(1)
+        pv.link_dims_chk.setChecked(True)
+        pv.grid_a.set_matrix(Matrix(a))
+        pv.vec_u_homo.set_vector(Vector(v))
+        pv.input_c.setText("1")
+        pv._refresh_validation()
+        if auto_solve:
+            pv.verify_current_property()
+        else:
+            pv._clear_results()
+
     def reset(self) -> None:
         """Restablece A y b a ceros 3×3; un aviso permite deshacerlo."""
         before_a = self.grid_a.snapshot()

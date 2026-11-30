@@ -774,3 +774,13 @@ class LUFactorizationView(QWidget):
             SystemType.INCONSISTENT: "sin solución",
         }
         show_toast(self, f"A x = b: {names.get(analysis.system_type, 'clasificado')}.", kind="info")
+
+    def load_exam_lu(self, a: list, b: list, *, auto_solve: bool = True) -> None:
+        self.grid.set_matrix(Matrix(a))
+        self._sync_b()
+        self.b_grid.set_matrix(Matrix([[val] for val in b]))
+        self._sync_controls(refresh_badge=True)
+        if auto_solve:
+            self.decompose()
+            if self.last_factorization is not None:
+                self.solve()

@@ -1315,6 +1315,49 @@ class VectorsView(QWidget):
             [Vector([1, 0, 0]), Vector([0, 1, 0]), Vector([0, 0, 1]), Vector([1, 1, 1])]
         )
 
+    def load_exam_basic(
+        self, op: str, u: list, v: list, *, k=None, auto_solve: bool = True
+    ) -> None:
+        self.tabs.setCurrentIndex(0)
+        vec_u = Vector(u)
+        vec_v = Vector(v)
+        self.basic_dim.setValue(vec_u.dimension)
+        op_map = {"add": (0, self.basic_add_btn), "sub": (1, self.basic_sub_btn), "scale": (2, self.basic_scale_btn)}
+        op_id, btn = op_map.get(op, (0, self.basic_add_btn))
+        btn.setChecked(True)
+        self._on_basic_op(op_id)
+        if k is not None:
+            self.basic_k.setText(str(k))
+        self.vec_u.set_vector(vec_u)
+        self.vec_v.set_vector(vec_v)
+        if auto_solve:
+            self._compute_basic()
+        else:
+            self.basic_result.set_empty_text("Pulsa Calcular")
+            self.basic_stepper.set_steps([])
+
+    def load_exam_combination(self, vectors: list, target: list, *, auto_solve: bool = True) -> None:
+        self.tabs.setCurrentIndex(2)
+        vecs = [Vector(v) for v in vectors]
+        tgt = Vector(target)
+        self.combo_dim.setValue(tgt.dimension)
+        self.combo_set.set_vectors(vecs)
+        self.target_editor.set_vector(tgt)
+        if auto_solve:
+            self._evaluate_combination()
+        else:
+            self.combo_stepper.set_steps([])
+
+    def load_exam_independence(self, vectors: list, *, auto_solve: bool = True) -> None:
+        self.tabs.setCurrentIndex(3)
+        vecs = [Vector(v) for v in vectors]
+        self.indep_dim.setValue(vecs[0].dimension)
+        self.indep_set.set_vectors(vecs)
+        if auto_solve:
+            self._evaluate_independence()
+        else:
+            self.indep_stepper.set_steps([])
+
     THEOREMS_TITLE = "Teoremas clave del Módulo 3"
 
     def theorems_html(self) -> str:

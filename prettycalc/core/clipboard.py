@@ -6,6 +6,7 @@ así como soporte para CSV, sintaxis de listas Python [[...]] y formato matricia
 
 from __future__ import annotations
 
+import math
 import re
 from fractions import Fraction
 from typing import Any, List, Optional, Sequence, Union
@@ -31,8 +32,13 @@ def matrix_to_tsv(matrix: Union[Matrix, Sequence[Sequence[Any]]], mode: str = "f
         for val in row:
             if isinstance(val, Fraction):
                 formatted = format_scalar(val, mode=mode)
-            elif isinstance(val, (int, float)):
-                formatted = format_scalar(val, mode=mode)
+            elif isinstance(val, int) and not isinstance(val, bool):
+                formatted = format_scalar(Fraction(val), mode=mode)
+            elif isinstance(val, float):
+                if math.isfinite(val):
+                    formatted = format_scalar(parse_scalar(val), mode=mode)
+                else:
+                    formatted = str(val)
             else:
                 formatted = str(val).strip()
             line_items.append(formatted)

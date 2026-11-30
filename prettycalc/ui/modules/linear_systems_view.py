@@ -680,3 +680,57 @@ class LinearSystemsView(QWidget):
         ]), preset="cramer", label="el caso IV (Cramer)")
         self._select_solver("cramer")
         self.solve_system()
+
+    def load_exam_system(
+        self,
+        augmented: list,
+        *,
+        solver: str = "gauss",
+        auto_solve: bool = True,
+    ) -> None:
+        """Carga un sistema [A | b] desde el selector de examen."""
+        self._select_solver(solver)
+        self._load_matrix(Matrix(augmented), preset=None, label="el ejercicio de guía")
+        if auto_solve:
+            self.solve_system()
+        else:
+            self.stepper_carousel.set_steps([])
+            self.dashboard_card.clear()
+
+    def load_exam_applied(
+        self,
+        kind: str,
+        payload: dict,
+        *,
+        auto_solve: bool = True,
+    ) -> None:
+        """Carga un problema aplicado en el panel de aplicaciones del Módulo 1."""
+        panel = self.applications_panel
+        if not panel.isVisible():
+            panel.setVisible(True)
+            self.applications_toggle.setChecked(True)
+        if not auto_solve:
+            self.stepper_carousel.set_steps([])
+            self.dashboard_card.clear()
+
+        if kind == "chemical":
+            panel.show_mode(0)
+            panel.reactants_edit.setText(payload["reactants"])
+            panel.products_edit.setText(payload["products"])
+            if auto_solve:
+                panel.balance_reaction()
+        elif kind == "leontief":
+            panel.show_mode(1)
+            panel.consumption_grid.set_matrix(Matrix(payload["consumption"]))
+            if auto_solve:
+                panel.solve_leontief()
+        elif kind == "diet":
+            panel.show_mode(2)
+            panel.diet_grid.set_matrix(Matrix(payload["table"]))
+            if auto_solve:
+                panel.solve_cambridge_diet()
+        elif kind == "traffic":
+            panel.show_mode(3)
+            panel.traffic_grid.set_matrix(Matrix(payload["network"]))
+            if auto_solve:
+                panel.solve_baltimore()

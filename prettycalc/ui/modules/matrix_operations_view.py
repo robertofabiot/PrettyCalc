@@ -1679,3 +1679,58 @@ class MatrixOperationsView(QWidget):
             self.load_associative_sample,
         )
         loaders[max(0, self.dist_prop_group.checkedId())]()
+
+    def load_exam_binary(self, op: str, a: list, b: list, *, auto_solve: bool = True) -> None:
+        self._set_page(PAGE_BINARY)
+        self._on_mode_changed(PAGE_BINARY)
+        op_map = {"add": (0, self.add_btn), "sub": (1, self.sub_btn), "mul": (2, self.mul_btn)}
+        op_id, btn = op_map.get(op, (2, self.mul_btn))
+        btn.setChecked(True)
+        self._on_op_changed(op_id)
+        self.grid_a.set_matrix(Matrix(a))
+        self.grid_b.set_matrix(Matrix(b))
+        self._refresh_compatibility()
+        if auto_solve:
+            self.compute()
+        else:
+            self._clear_result()
+
+    def load_exam_scalar(self, k, a: list, *, auto_solve: bool = True) -> None:
+        self._set_page(PAGE_SCALAR)
+        self._on_mode_changed(PAGE_SCALAR)
+        self.scalar_edit.setText(str(k))
+        self.grid_scalar.set_matrix(Matrix(a))
+        self._refresh_compatibility()
+        if auto_solve:
+            self.compute()
+        else:
+            self._clear_result()
+
+    def load_exam_transpose(
+        self, a: list, *, b: Optional[list] = None, k=None, auto_solve: bool = True
+    ) -> None:
+        self._set_page(PAGE_TRANSPOSE)
+        self._on_mode_changed(PAGE_TRANSPOSE)
+        self.grid_transpose.set_matrix(Matrix(a))
+        if b is not None:
+            self.include_b_btn.setChecked(True)
+            self.grid_transpose_b.set_matrix(Matrix(b))
+        else:
+            self.include_b_btn.setChecked(False)
+        if k is not None:
+            self.identity_scalar_edit.setText(str(k))
+        self._refresh_compatibility()
+        if auto_solve:
+            self.compute()
+        else:
+            self._clear_result()
+
+    def load_exam_inverse(self, a: list, *, auto_solve: bool = True) -> None:
+        self._set_page(PAGE_INVERSE)
+        self._on_mode_changed(PAGE_INVERSE)
+        self.grid_inverse.set_matrix(Matrix(a))
+        self._refresh_compatibility()
+        if auto_solve:
+            self.compute()
+        else:
+            self._clear_result()
