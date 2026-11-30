@@ -1039,6 +1039,7 @@ class _NewtonRaphsonTab(QWidget):
         self._maxiter_spin.setStyleSheet(f"font-size: 14px; font-family: {FONT_FAMILY_MONO};")
 
         lv.addLayout(_field_row("f(x) =", self._fx_edit, "Expresión en x compatible con SymPy. Usa ** para potencia."))
+        lv.addLayout(self._build_fx_keypad())
         lv.addLayout(_field_row("x0 =", self._x0_edit, "Valor inicial de la iteración."))
         lv.addLayout(_field_row("Tolerancia (%) =", self._tol_edit, "Parada cuando εa ≤ tolerancia."))
         lv.addLayout(_field_row("Máx. iteraciones =", self._maxiter_spin))
@@ -1090,6 +1091,52 @@ class _NewtonRaphsonTab(QWidget):
         splitter.addWidget(right)
         splitter.setSizes([360, 700])
         root.addWidget(splitter, stretch=1)
+
+    def _build_fx_keypad(self) -> QGridLayout:
+        """Teclado en pantalla con símbolos comunes para editar f(x)."""
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        grid.setContentsMargins(0, 0, 0, 4)
+
+        keys = [
+            [("x", "x"), ("+", "+"), ("−", "-"), ("×", "*"), ("÷", "/")],
+            [("^", "**"), ("(", "("), (")", ")"), ("√", "sqrt("), ("π", "pi")],
+            [("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("exp", "exp("), ("log", "log(")],
+            [("abs", "abs("), ("e", "E"), (".", "."), ("⌫", "__BACK__"), ("C", "__CLEAR__")],
+        ]
+
+        btn_style = "font-size: 12px; padding: 4px 6px; min-height: 24px;"
+
+        for r, row in enumerate(keys):
+            for c, (label, token) in enumerate(row):
+                btn = QPushButton(label)
+                btn.setFocusPolicy(Qt.NoFocus)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(btn_style)
+                if token == "__BACK__":
+                    btn.setToolTip("Borrar carácter anterior")
+                    btn.clicked.connect(self._on_keypad_backspace)
+                elif token == "__CLEAR__":
+                    btn.setToolTip("Limpiar f(x)")
+                    btn.clicked.connect(self._on_keypad_clear)
+                else:
+                    btn.setToolTip(f"Insertar {token}")
+                    btn.clicked.connect(lambda _=False, t=token: self._on_keypad_insert(t))
+                grid.addWidget(btn, r, c)
+
+        return grid
+
+    def _on_keypad_insert(self, token: str) -> None:
+        self._fx_edit.insert(token)
+        self._fx_edit.setFocus()
+
+    def _on_keypad_backspace(self) -> None:
+        self._fx_edit.backspace()
+        self._fx_edit.setFocus()
+
+    def _on_keypad_clear(self) -> None:
+        self._fx_edit.clear()
+        self._fx_edit.setFocus()
 
     # ── Gráfica ──────────────────────────────────────────────────────────────
 
