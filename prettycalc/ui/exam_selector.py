@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html import escape
-from typing import Optional
+from typing import Callable, List, Optional
 
 try:
     from PySide6.QtWidgets import (
@@ -21,10 +22,12 @@ try:
         QVBoxLayout,
         QWidget,
     )
-    from PySide6.QtCore import QEvent, Qt, Signal
+    from PySide6.QtCore import QEvent, QPointF, QTimer, Qt, Signal
+    from PySide6.QtGui import QColor, QPainter, QPen
 except ImportError:  # pragma: no cover
     QDialog = object  # type: ignore
     QFrame = object  # type: ignore
+    QWidget = object  # type: ignore
     Signal = lambda *args: None  # type: ignore
 
 from prettycalc.core.exam_catalog import (
@@ -33,6 +36,7 @@ from prettycalc.core.exam_catalog import (
     SubItem,
     search_exercises,
 )
+from prettycalc.core.types import Matrix, Vector, format_scalar
 from prettycalc.ui.theme import (
     COLOR_ACCENT_WARNING,
     COLOR_BG_BASE,
@@ -50,7 +54,10 @@ from prettycalc.ui.theme import (
 
 __all__ = [
     "ExamGuidePanel",
+    "ExamRequestIndicator",
     "ExamSelectorDialog",
+    "StagedExamFill",
+    "build_staged_exam_fill",
     "dispatch_exam_exercise",
 ]
 
@@ -555,3 +562,588 @@ def dispatch_exam_exercise(
             active_subitem_key=active_sub.key if active_sub else None,
             visible=show_guide,
         )
+
+
+class ExamRequestIndicator(QWidget):
+    """Indicador mínimo y sutil (solo ícono, ≤ 2 s) al solicitar un numeral."""
+
+    DEFAULT_TIMEOUT_MS = 1500
+
+    def __init__(self, host: QWidget) -> None:
+        super().__init__(host)
+        self.setObjectName("examRequestIndicator")
+        self.setFixedSize(22, 22)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def reposition(self) -> None:
+        host = self.parentWidget()
+        if host is None:
+            return
+        self.move(max(4, host.width() - self.width() - 12), max(4, host.height() - self.height() - 12))
+
+    def pulse(self, timeout_ms: int = DEFAULT_TIMEOUT_MS) -> None:
+        """Muestra el ícono sutil durante ``timeout_ms`` (acotado a 2000 ms)."""
+        clamped = max(200, min(2000, int(timeout_ms)))
+        self.reposition()
+        self.show()
+        self.raise_()
+        self._timer.start(clamped)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        bg = QColor(COLOR_SURFACE_ELEVATED)
+        bg.setAlpha(185)
+        border = QColor(COLOR_INTERACTIVE_IDLE)
+        border.setAlpha(85)
+        painter.setBrush(bg)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 10.0, 10.0)
+
+        glyph = QColor(COLOR_INTERACTIVE_IDLE)
+        glyph.setAlpha(210)
+        pen = QPen(glyph, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(6.5, 11.5), QPointF(9.5, 14.5))
+        painter.drawLine(QPointF(9.5, 14.5), QPointF(15.5, 8.0))
+        painter.end()
+
+
+@dataclass
+class StagedExamFill:
+    """Cola de rellenado paso a paso para ir cargando un ejercicio valor por valor."""
+
+    exercise: ExamExercise
+    prepare: Callable[[], None]
+    steps: List[Callable[[], None]]
+    index: int = 0
+    prepared: bool = False
+
+    def has_remaining(self) -> bool:
+        return self.index < len(self.steps)
+
+    def advance(self) -> bool:
+        """Prepara el módulo destino en el primer paso y rellena el siguiente valor."""
+        if not self.prepared:
+            self.prepare()
+            self.prepared = True
+        if self.index >= len(self.steps):
+            return False
+        self.steps[self.index]()
+        self.index += 1
+        return True
+
+
+def _blank_grid(grid, rows: int, cols: int) -> None:
+    """Deja las celdas de ``DynamicMatrixGrid`` vacías manteniendo su tamaño."""
+    grid.set_raw_strings([[""] * cols for _ in range(rows)])
+
+
+def _blank_vector(editor, dim: int) -> None:
+    """Deja las componentes de ``VectorColumnEditor`` vacías."""
+    editor.grid.set_raw_strings([[""] for _ in range(dim)])
+
+
+def _append_matrix_steps(
+    steps: List[Callable[[], None]],
+    grid,
+    data: list,
+    *,
+    on_step: Optional[Callable[[], None]] = None,
+) -> None:
+    mat = Matrix(data)
+    for r in range(mat.rows):
+        for c in range(mat.cols):
+            val_str = format_scalar(mat.get(r, c), mode="fraction")
+
+            def _fill(g=grid, row=r, col=c, text=val_str, cb=on_step) -> None:
+                if row < len(g.cells) and col < len(g.cells[row]):
+                    g.cells[row][col].setText(text)
+                    g.matrixChanged.emit()
+                if cb is not None:
+                    cb()
+
+            steps.append(_fill)
+
+
+def _append_vector_steps(
+    steps: List[Callable[[], None]],
+    editor,
+    values: list,
+    *,
+    on_step: Optional[Callable[[], None]] = None,
+) -> None:
+    vec = Vector(values)
+    for i in range(vec.dimension):
+        val_str = format_scalar(vec[i], mode="fraction")
+
+        def _fill(ed=editor, idx=i, text=val_str, cb=on_step) -> None:
+            if idx < len(ed.grid.cells) and ed.grid.cells[idx]:
+                ed.grid.cells[idx][0].setText(text)
+                ed.grid.matrixChanged.emit()
+            if cb is not None:
+                cb()
+
+        steps.append(_fill)
+
+
+def _append_vector_set_steps(
+    steps: List[Callable[[], None]],
+    vector_set,
+    vectors: list,
+) -> None:
+    for vec_idx, values in enumerate(vectors):
+        vec = Vector(values)
+        for comp_idx in range(vec.dimension):
+            val_str = format_scalar(vec[comp_idx], mode="fraction")
+
+            def _fill(vs=vector_set, vi=vec_idx, ci=comp_idx, text=val_str) -> None:
+                if vi < len(vs.editors):
+                    ed = vs.editors[vi]
+                    if ci < len(ed.grid.cells) and ed.grid.cells[ci]:
+                        ed.grid.cells[ci][0].setText(text)
+                        ed.grid.matrixChanged.emit()
+
+            steps.append(_fill)
+
+
+def _zeros_matrix(data: list) -> list:
+    mat = Matrix(data)
+    return [[0] * mat.cols for _ in range(mat.rows)]
+
+
+def build_staged_exam_fill(
+    window,
+    exercise: ExamExercise,
+    *,
+    subitem: Optional[SubItem] = None,
+) -> StagedExamFill:
+    """Construye la sesión de rellenado número a número para ``exercise``."""
+    active_sub = subitem
+    if active_sub is None and exercise.subitems:
+        active_sub = exercise.subitems[0]
+
+    action = active_sub.action if active_sub and active_sub.action else exercise.action
+    payload = active_sub.payload if active_sub is not None else exercise.payload
+    steps: List[Callable[[], None]] = []
+    setup_fn: Callable[[], None] = lambda: None
+
+    # ── Módulo 1: Sistemas Lineales / Cramer / Aplicaciones ──────────────────
+    if action in ("linear_system", "cramer"):
+        v = window.linear_systems_view
+        solver = payload.get("solver", "cramer" if action == "cramer" else "gauss")
+        mat = Matrix(payload["augmented"])
+
+        def setup_fn() -> None:
+            v._user_dirty = False
+            v.load_exam_system(_zeros_matrix(payload["augmented"]), solver=solver, auto_solve=False)
+            v._loading_preset = True
+            try:
+                _blank_grid(v.matrix_grid, mat.rows, mat.cols)
+            finally:
+                v._loading_preset = False
+
+        _append_matrix_steps(steps, v.matrix_grid, payload["augmented"], on_step=v._refresh_method_state)
+
+    elif action == "applied_chemical":
+        v = window.linear_systems_view
+        panel = v.applications_panel
+
+        def setup_fn() -> None:
+            v.load_exam_applied("chemical", {"reactants": "", "products": ""}, auto_solve=False)
+
+        steps.append(lambda: panel.reactants_edit.setText(payload["reactants"]))
+        steps.append(lambda: panel.products_edit.setText(payload["products"]))
+
+    elif action in ("applied_leontief", "applied_diet", "applied_traffic"):
+        v = window.linear_systems_view
+        panel = v.applications_panel
+        kind_map = {
+            "applied_leontief": ("leontief", "consumption", panel.consumption_grid),
+            "applied_diet": ("diet", "table", panel.diet_grid),
+            "applied_traffic": ("traffic", "network", panel.traffic_grid),
+        }
+        kind, key, grid = kind_map[action]
+        mat = Matrix(payload[key])
+
+        def setup_fn() -> None:
+            v.load_exam_applied(kind, {key: _zeros_matrix(payload[key])}, auto_solve=False)
+            _blank_grid(grid, mat.rows, mat.cols)
+
+        _append_matrix_steps(steps, grid, payload[key])
+
+    # ── Módulo 2: Álgebra Matricial ──────────────────────────────────────────
+    elif action == "matrix_ops":
+        v = window.matrix_operations_view
+        a_mat = Matrix(payload["A"])
+        b_mat = Matrix(payload["B"])
+
+        def setup_fn() -> None:
+            v.load_exam_binary(
+                payload["op"],
+                _zeros_matrix(payload["A"]),
+                _zeros_matrix(payload["B"]),
+                auto_solve=False,
+            )
+            _blank_grid(v.grid_a, a_mat.rows, a_mat.cols)
+            _blank_grid(v.grid_b, b_mat.rows, b_mat.cols)
+
+        _append_matrix_steps(steps, v.grid_a, payload["A"], on_step=v._refresh_compatibility)
+        _append_matrix_steps(steps, v.grid_b, payload["B"], on_step=v._refresh_compatibility)
+
+    elif action == "matrix_scalar":
+        v = window.matrix_operations_view
+        a_mat = Matrix(payload["A"])
+
+        def setup_fn() -> None:
+            v.load_exam_scalar("", _zeros_matrix(payload["A"]), auto_solve=False)
+            _blank_grid(v.grid_scalar, a_mat.rows, a_mat.cols)
+
+        steps.append(lambda: (v.scalar_edit.setText(str(payload["k"])), v._refresh_compatibility()))
+        _append_matrix_steps(steps, v.grid_scalar, payload["A"], on_step=v._refresh_compatibility)
+
+    elif action == "matrix_transpose":
+        v = window.matrix_operations_view
+        a_mat = Matrix(payload["A"])
+        b_raw = payload.get("B")
+        b_mat = Matrix(b_raw) if b_raw is not None else None
+        k_val = payload.get("scalar")
+
+        def setup_fn() -> None:
+            v.load_exam_transpose(
+                _zeros_matrix(payload["A"]),
+                b=(_zeros_matrix(b_raw) if b_raw is not None else None),
+                k=("" if k_val is not None else None),
+                auto_solve=False,
+            )
+            _blank_grid(v.grid_transpose, a_mat.rows, a_mat.cols)
+            if b_mat is not None:
+                _blank_grid(v.grid_transpose_b, b_mat.rows, b_mat.cols)
+
+        _append_matrix_steps(steps, v.grid_transpose, payload["A"], on_step=v._refresh_compatibility)
+        if b_raw is not None:
+            _append_matrix_steps(steps, v.grid_transpose_b, b_raw, on_step=v._refresh_compatibility)
+        if k_val is not None:
+            steps.append(lambda: (v.identity_scalar_edit.setText(str(k_val)), v._refresh_compatibility()))
+
+    elif action == "matrix_inverse":
+        v = window.matrix_operations_view
+        a_mat = Matrix(payload["A"])
+
+        def setup_fn() -> None:
+            v.load_exam_inverse(_zeros_matrix(payload["A"]), auto_solve=False)
+            _blank_grid(v.grid_inverse, a_mat.rows, a_mat.cols)
+
+        _append_matrix_steps(steps, v.grid_inverse, payload["A"], on_step=v._refresh_compatibility)
+
+    # ── Módulo 3: Vectores en ℝⁿ ─────────────────────────────────────────────
+    elif action == "vectors_basic":
+        v = window.vectors_view
+        op = payload["op"]
+        u_vec = Vector(payload["u"])
+        v_vec = Vector(payload["v"])
+        k_val = payload.get("k")
+
+        def setup_fn() -> None:
+            v.load_exam_basic(
+                op,
+                [0] * u_vec.dimension,
+                [0] * v_vec.dimension,
+                k=("" if k_val is not None else None),
+                auto_solve=False,
+            )
+            if op != "scale":
+                _blank_vector(v.vec_u, u_vec.dimension)
+            _blank_vector(v.vec_v, v_vec.dimension)
+
+        if k_val is not None:
+            steps.append(lambda: (v.basic_k.setText(str(k_val)), v._on_basic_inputs_changed()))
+        if op != "scale":
+            _append_vector_steps(steps, v.vec_u, payload["u"], on_step=v._on_basic_inputs_changed)
+        _append_vector_steps(steps, v.vec_v, payload["v"], on_step=v._on_basic_inputs_changed)
+
+    elif action == "vectors_combination":
+        v = window.vectors_view
+        vecs = [Vector(vec) for vec in payload["vectors"]]
+        tgt = Vector(payload["target"])
+
+        def setup_fn() -> None:
+            v.load_exam_combination(
+                [[0] * tgt.dimension for _ in vecs],
+                [0] * tgt.dimension,
+                auto_solve=False,
+            )
+            for ed in v.combo_set.editors:
+                _blank_vector(ed, tgt.dimension)
+            _blank_vector(v.target_editor, tgt.dimension)
+
+        _append_vector_set_steps(steps, v.combo_set, payload["vectors"])
+        _append_vector_steps(steps, v.target_editor, payload["target"])
+
+    elif action == "vectors_independence":
+        v = window.vectors_view
+        vecs = [Vector(vec) for vec in payload["vectors"]]
+        dim = vecs[0].dimension
+
+        def setup_fn() -> None:
+            v.load_exam_independence([[0] * dim for _ in vecs], auto_solve=False)
+            for ed in v.indep_set.editors:
+                _blank_vector(ed, dim)
+
+        _append_vector_set_steps(steps, v.indep_set, payload["vectors"])
+
+    # ── Módulo 4: Ecuaciones Matriciales ─────────────────────────────────────
+    elif action == "matrix_equation":
+        v = window.matrix_equations_view
+        a_mat = Matrix(payload["A"])
+        b_vec = Vector(payload["b"])
+
+        def setup_fn() -> None:
+            v.load_exam_equation(_zeros_matrix(payload["A"]), [0] * b_vec.dimension, auto_solve=False)
+            _blank_grid(v.grid_a, a_mat.rows, a_mat.cols)
+            _blank_vector(v.vec_b, b_vec.dimension)
+
+        _append_matrix_steps(steps, v.grid_a, payload["A"], on_step=v._refresh_formula)
+        _append_vector_steps(steps, v.vec_b, payload["b"], on_step=v._refresh_formula)
+
+    elif action == "matrix_vector_distributive":
+        v = window.matrix_equations_view
+        pv = v.properties_view
+        a_mat = Matrix(payload["A"])
+        u_vec = Vector(payload["u"])
+        v_vec = Vector(payload["v"])
+
+        def setup_fn() -> None:
+            v.load_exam_distributive(
+                _zeros_matrix(payload["A"]),
+                [0] * u_vec.dimension,
+                [0] * v_vec.dimension,
+                auto_solve=False,
+            )
+            _blank_grid(pv.grid_a, a_mat.rows, a_mat.cols)
+            _blank_vector(pv.vec_u_dist, u_vec.dimension)
+            _blank_vector(pv.vec_v_dist, v_vec.dimension)
+
+        _append_matrix_steps(steps, pv.grid_a, payload["A"], on_step=pv._refresh_validation)
+        _append_vector_steps(steps, pv.vec_u_dist, payload["u"], on_step=pv._refresh_validation)
+        _append_vector_steps(steps, pv.vec_v_dist, payload["v"], on_step=pv._refresh_validation)
+
+    elif action == "matrix_vector_eval":
+        v = window.matrix_equations_view
+        pv = v.properties_view
+        a_mat = Matrix(payload["A"])
+        v_vec = Vector(payload["v"])
+
+        def setup_fn() -> None:
+            v.load_exam_product_av(_zeros_matrix(payload["A"]), [0] * v_vec.dimension, auto_solve=False)
+            _blank_grid(pv.grid_a, a_mat.rows, a_mat.cols)
+            _blank_vector(pv.vec_u_homo, v_vec.dimension)
+
+        _append_matrix_steps(steps, pv.grid_a, payload["A"], on_step=pv._refresh_validation)
+        _append_vector_steps(steps, pv.vec_u_homo, payload["v"], on_step=pv._refresh_validation)
+
+    # ── Módulo 5: Determinantes y Adjunta ────────────────────────────────────
+    elif action in ("determinant", "adjugate", "determinant_properties"):
+        v = window.determinants_view
+        method = (
+            "adjugate" if action == "adjugate"
+            else ("properties" if action == "determinant_properties" else payload["method"])
+        )
+        a_mat = Matrix(payload["A"])
+        b_raw = payload.get("B")
+        b_mat = Matrix(b_raw) if b_raw is not None else None
+        k_val = payload.get("k")
+
+        def setup_fn() -> None:
+            v.load_exam_determinant(
+                method,
+                _zeros_matrix(payload["A"]),
+                b=(_zeros_matrix(b_raw) if b_raw is not None else None),
+                k=("" if k_val is not None else None),
+                auto_solve=False,
+            )
+            _blank_grid(v.grid, a_mat.rows, a_mat.cols)
+            if b_mat is not None:
+                _blank_grid(v.grid_b, b_mat.rows, b_mat.cols)
+
+        _append_matrix_steps(steps, v.grid, payload["A"])
+        if b_raw is not None:
+            _append_matrix_steps(steps, v.grid_b, b_raw)
+        if k_val is not None:
+            steps.append(lambda: v.scalar_k.setText(str(k_val)))
+
+    # ── Módulo 6: Factorización LU ───────────────────────────────────────────
+    elif action == "lu":
+        v = window.lu_view
+        a_mat = Matrix(payload["A"])
+        b_vec = Vector(payload["b"])
+
+        def setup_fn() -> None:
+            v.load_exam_lu(_zeros_matrix(payload["A"]), [0] * b_vec.dimension, auto_solve=False)
+            _blank_grid(v.grid, a_mat.rows, a_mat.cols)
+            _blank_grid(v.b_grid, b_vec.dimension, 1)
+
+        refresh_lu = lambda: v._sync_controls(refresh_badge=True)
+        _append_matrix_steps(steps, v.grid, payload["A"], on_step=refresh_lu)
+        _append_matrix_steps(steps, v.b_grid, [[val] for val in payload["b"]], on_step=refresh_lu)
+
+    # ── Módulo 9: Métodos Numéricos ──────────────────────────────────────────
+    elif action == "positional":
+        v = window.numerical_methods_view
+        tab = v._positional_tab
+
+        def setup_fn() -> None:
+            v._tabs.setCurrentIndex(2)
+            tab._num_edit.clear()
+            tab._browser.clear()
+
+        steps.append(lambda: tab._num_edit.setText(str(payload["number"])))
+
+    elif action == "error_propagation":
+        v = window.numerical_methods_view
+        tab = v._errors_tab
+
+        def setup_fn() -> None:
+            v._tabs.setCurrentIndex(3)
+            tab._prop_fx_edit.clear()
+            tab._prop_x_edit.clear()
+            tab._prop_dx_edit.clear()
+            tab._prop_result_lbl.setText("")
+
+        steps.append(lambda: tab._prop_fx_edit.setText(payload["expr"]))
+        steps.append(lambda: tab._prop_x_edit.setText(f"{payload['x']:g}"))
+        steps.append(lambda: tab._prop_dx_edit.setText(f"{payload['dx']:g}"))
+
+    elif action == "error_comparison":
+        v = window.numerical_methods_view
+        tab = v._errors_tab
+
+        def setup_fn() -> None:
+            v._tabs.setCurrentIndex(3)
+            tab._xtrue_edit.clear()
+            tab._xapprox_edit.clear()
+            tab._err_result_lbl.setText("")
+
+        steps.append(lambda: tab._xtrue_edit.setText(f"{payload['x_true']:g}"))
+        steps.append(lambda: tab._xapprox_edit.setText(f"{payload['x_approx']:g}"))
+
+    elif action == "maclaurin":
+        v = window.numerical_methods_view
+        tab = v._errors_tab
+
+        def setup_fn() -> None:
+            v._tabs.setCurrentIndex(3)
+            tab._mac_x_edit.clear()
+            tab._mac_tol_edit.clear()
+            tab._mac_true_edit.clear()
+            tab._mac_result_lbl.setText("")
+            tab._mac_table.setRowCount(0)
+
+        steps.append(lambda: tab._mac_x_edit.setText(f"{payload['x']:g}"))
+        steps.append(lambda: tab._mac_tol_edit.setText(f"{payload['tol_pct']:g}"))
+        steps.append(lambda: tab._mac_true_edit.setText(f"{payload['true_value']:.6f}"))
+
+    elif action == "bisection":
+        v = window.numerical_methods_view
+        tab = v._bisection_tab
+        max_it = payload["max_iter"]
+
+        def setup_fn() -> None:
+            v.load_bisection_preset(
+                "",
+                0,
+                0,
+                0,
+                50,
+                stop_by_ea_pct=payload.get("stop_by_ea_pct", False),
+                auto_solve=False,
+            )
+            tab._fx_edit.clear()
+            tab._a_edit.clear()
+            tab._b_edit.clear()
+            tab._tol_edit.clear()
+
+        steps.append(lambda: tab._fx_edit.setText(payload["expr"]))
+        steps.append(lambda: tab._a_edit.setText(f"{payload['a']:g}"))
+        steps.append(lambda: tab._b_edit.setText(f"{payload['b']:g}"))
+        steps.append(lambda: tab._tol_edit.setText(f"{payload['tol']:g}"))
+        if max_it != 50:
+            steps.append(lambda: tab._maxiter_spin.setValue(max_it))
+
+    elif action == "newton_raphson":
+        v = window.numerical_methods_view
+        tab = v._newton_tab
+        max_it = payload.get("max_iter", 50)
+
+        def setup_fn() -> None:
+            v.load_newton_preset("", 0, 0, 50, auto_solve=False)
+            tab._fx_edit.clear()
+            tab._x0_edit.clear()
+            tab._tol_edit.clear()
+
+        steps.append(lambda: tab._fx_edit.setText(payload["expr"]))
+        steps.append(lambda: tab._x0_edit.setText(f"{payload['x0']:g}"))
+        steps.append(lambda: tab._tol_edit.setText(f"{payload['tol_pct']:g}"))
+        if max_it != 50:
+            steps.append(lambda: tab._maxiter_spin.setValue(max_it))
+
+    # ── Módulo 10: Métodos Iterativos ────────────────────────────────────────
+    elif action == "iterative":
+        v = window.iterative_view
+        a_rows = payload["A"]
+        b_vals = payload["b"]
+        n = len(a_rows)
+        x0 = payload.get("x0")
+        has_nonzero_x0 = bool(x0) and any(val != 0 for val in x0)
+        augmented = [list(row) + [val] for row, val in zip(a_rows, b_vals)]
+
+        def setup_fn() -> None:
+            v.load_exam_preset(
+                [[0] * n for _ in range(n)],
+                [0] * n,
+                x0=x0,
+                method=payload.get("method", "both"),
+                tol_fraction=payload["tol_fraction"],
+                criterion=payload.get("criterion", "relative"),
+                max_iter=payload.get("max_iter", 50),
+                auto_solve=False,
+            )
+            v._loading = True
+            try:
+                _blank_grid(v.grid, n, n + 1)
+                if has_nonzero_x0:
+                    _blank_grid(v.x0_grid, 1, n)
+            finally:
+                v._loading = False
+            v._analysis_timer.stop()
+            v.refresh_analysis()
+
+        def _refresh_iter() -> None:
+            v._analysis_timer.stop()
+            v.refresh_analysis()
+
+        _append_matrix_steps(steps, v.grid, augmented, on_step=_refresh_iter)
+        if has_nonzero_x0:
+            _append_matrix_steps(steps, v.x0_grid, [list(x0)], on_step=_refresh_iter)
+
+    def _prepare_all() -> None:
+        window.set_module(exercise.module_index)
+        setup_fn()
+        if hasattr(window, "exam_guide_panel"):
+            window.exam_guide_panel.show_exercise(
+                exercise,
+                active_subitem_key=active_sub.key if active_sub else None,
+                visible=False,
+            )
+
+    return StagedExamFill(
+        exercise=exercise,
+        prepare=_prepare_all,
+        steps=steps,
+    )
